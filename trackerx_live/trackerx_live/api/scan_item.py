@@ -5,9 +5,16 @@ from trackerx_live.trackerx_live.utils.cell_operator_ws_util import (
     validate_workstation_for_supported_operation,
 )
 import json
+import datetime
 
 from trackerx_live.trackerx_live.utils.trackerx_live_settings_util import TrackerXLiveSettings
 from trackerx_live.trackerx_live.utils.sequence_of_operation import SequenceOfOpeationUtil
+
+LOG = frappe.logger("trackerx_live")  # writes to sites/.../logs/frappe.log
+
+
+def _now_iso():
+    return datetime.datetime.utcnow().replace(tzinfo=datetime.timezone.utc).isoformat()
 
 
 @frappe.whitelist()
@@ -79,11 +86,18 @@ def scan_item(tags, workstation, scan_source="QC", remarks=None):
                 production_item_name = tag_map.production_item
 
                 # --- Sequence / Strict Operation Flow validation (repo utility) ---
-                # This utility should encapsulate:
-                #   - op is part of route
-                #   - previous op scanned when strict flow is ON
-                #   - any “already scanned in this op” duplicates
-                # It returns a dict like: {"is_allowed": bool, "message": str?, "expected_prev": str?, "reason": str?}
+                LOG.info({
+                    "event": "sequence_check_start",
+                    "ts": _now_iso(),
+                    "tag_number": tag_number,
+                    "production_item": production_item_name,
+                    "workstation": workstation,
+                    "operation": operation,
+                    "physical_cell": physical_cell,
+                    "strict_operation_flow": strict_operation_flow,
+                    "auto_adjust_intermediate_operation": auto_adjust_intermediate_operation,
+                })
+
                 seq_result = SequenceOfOpeationUtil.can_this_item_scan_in_this_operation(
                     production_item=production_item_name,
                     workstation=workstation,
@@ -92,6 +106,20 @@ def scan_item(tags, workstation, scan_source="QC", remarks=None):
                 )
 
                 if not seq_result or not isinstance(seq_result, dict):
+                    # Unexpected response from validator util
+                    frappe.log_error(
+                        message=json.dumps({
+                            "event": "sequence_check_unexpected_response",
+                            "ts": _now_iso(),
+                            "tag_number": tag_number,
+                            "production_item": production_item_name,
+                            "workstation": workstation,
+                            "operation": operation,
+                            "physical_cell": physical_cell,
+                            "seq_result": seq_result
+                        }, default=str),
+                        title="TrackerX Live: Sequence Check Unexpected Response"
+                    )
                     frappe.throw(
                         "Sequence validation failed due to an unexpected response. Please contact your supervisor.",
                         frappe.ValidationError,
@@ -101,21 +129,48 @@ def scan_item(tags, workstation, scan_source="QC", remarks=None):
                 if not is_allowed:
                     # Prefer the utility's message if present
                     msg = seq_result.get("message")
-
-                    # If strict flow is ON and utility hints the expected previous op, show it crisply
                     expected_prev = seq_result.get("expected_prev")
+                    reason = seq_result.get("reason")
+
+                    # Log the SOP block with context
+                    frappe.log_error(
+                        message=json.dumps({
+                            "event": "sequence_check_block",
+                            "ts": _now_iso(),
+                            "tag_number": tag_number,
+                            "production_item": production_item_name,
+                            "workstation": workstation,
+                            "operation": operation,
+                            "physical_cell": physical_cell,
+                            "strict_operation_flow": strict_operation_flow,
+                            "auto_adjust_intermediate_operation": auto_adjust_intermediate_operation,
+                            "expected_prev": expected_prev,
+                            "reason": reason,
+                            "message": msg
+                        }, default=str),
+                        title="TrackerX Live: SOP Blocked"
+                    )
+
                     if strict_operation_flow and expected_prev:
-                        # If auto-adjust flag is ON, still block but guide operator with expected previous op
-                        # We do not auto-insert any intermediate scans here.
                         msg = msg or _("Strict Operation Flow: please scan the expected previous operation first: {0}").format(expected_prev)
                         frappe.throw(msg, frappe.ValidationError)
 
-                    # Fallback messaging
                     if not msg:
-                        # Keep your original duplicate-scan message only as a LAST fallback
                         msg = "Scan not allowed at this step. This item may have already been scanned in this operation or the sequence is invalid."
 
                     frappe.throw(msg, frappe.ValidationError)
+
+                # Allowed → record an info log
+                LOG.info({
+                    "event": "sequence_check_pass",
+                    "ts": _now_iso(),
+                    "tag_number": tag_number,
+                    "production_item": production_item_name,
+                    "workstation": workstation,
+                    "operation": operation,
+                    "physical_cell": physical_cell,
+                    "seq_reason": seq_result.get("reason"),
+                })
 
                 # --- Load domain docs (unchanged from your version) ---
                 production_item_doc = frappe.get_doc("Production Item", production_item_name)
@@ -193,6 +248,18 @@ def scan_item(tags, workstation, scan_source="QC", remarks=None):
                     }
                 )
                 scan_log_doc.insert(ignore_permissions=True)
+
+                # Success log
+                LOG.info({
+                    "event": "scan_log_created",
+                    "ts": _now_iso(),
+                    "scan_log_id": scan_log_doc.name,
+                    "production_item": production_item_name,
+                    "operation": operation,
+                    "workstation": workstation,
+                    "physical_cell": physical_cell,
+                    "scanned_by": frappe.session.user,
+                })
 
                 # (Optional) publish realtime to dashboards here if you already use it
                 # frappe.publish_realtime(event="txlive_scan", message={"scan_log": scan_log_doc.name})
