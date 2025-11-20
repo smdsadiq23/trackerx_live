@@ -493,11 +493,11 @@ def bulk_review_and_update_qc_status(items_data):
         for item in items_data:
             result = reclassify(
                 production_item_name=item.get("production_item_name"),
-                updated_items={
+                defective_units=[{
                     "status": item.get("status"),
                     "defects": item.get("defects", []),
                     "remarks": item.get("remarks")
-                }
+                }]
             )
             
             results.append({
