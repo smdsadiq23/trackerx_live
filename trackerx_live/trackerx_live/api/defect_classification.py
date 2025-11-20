@@ -96,7 +96,8 @@ def get_qc_rejected_units(view="list"):
             LEFT JOIN
                 `tabSales Order` so ON so.name = wo.sales_order
             LEFT JOIN
-                `tabSales Order Item` soi ON soi.name = wo.sales_order_item
+                `tabSales Order Item` soi ON soi.parent = wo.sales_order
+                    AND soi.custom_size = pi.size
 
             WHERE
                 pi.status = 'In Production'
