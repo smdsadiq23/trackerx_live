@@ -158,6 +158,18 @@ def get_qc_rejected_units(view="list"):
             
             item_scan_log_doc = frappe.get_doc("Item Scan Log", item.scan_log_id)
 
+            # Extract defect details properly
+            defects = []
+            for defect_row in item_scan_log_doc.defect_list:
+                defects.append({
+                    "defect": defect_row.defect,
+                    "defect_type": defect_row.defect_type,
+                    "defect_code": defect_row.defect_code,
+                    "defect_description": defect_row.defect_description,
+                    "severity": defect_row.severity,
+                    "defect_category": defect_row.defect_category
+                })
+
             item_detail = {
                 "production_item": item.production_item,
                 "production_item_number": item.production_item_number,
@@ -179,7 +191,8 @@ def get_qc_rejected_units(view="list"):
                 "cell": physical_cell,
                 "operation": operation,
                 "workstation": workstation,
-                "defect_list": item_scan_log_doc.defect_list
+                "defect_list": defects,
+                "defect_count": len(defects)
             }
             
             list.append(item_detail)
