@@ -188,8 +188,7 @@ def get_qc_rejected_units(view="list"):
                 "cell": physical_cell,
                 "operation": operation,
                 "workstation": workstation,
-                "defect_list": defects,
-                "defect_count": len(defects)
+                "defect_list": defects
             }
             
             list.append(item_detail)
