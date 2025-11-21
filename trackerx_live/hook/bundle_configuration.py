@@ -272,7 +272,6 @@ def create_tracking_order_from_bundle_creation(doc, method=None):
 
 def create_production_items(doc, tracking_order):
 
-
     try:
         # Create bundle configurations for each component
         component_bc_dict = {}
@@ -288,7 +287,7 @@ def create_production_items(doc, tracking_order):
                     component_bundle_configuration.bundle_quantity = bundle_configuration.bundle_quantity
                     component_bundle_configuration.number_of_bundles = bundle_configuration.number_of_bundles
                     component_bundle_configuration.production_type = bundle_configuration.production_type
-                    component_bundle_configuration.component = component.component_name
+                    component_bundle_configuration.component = component.name
                     component_bundle_configuration.parent_component = bundle_configuration.name
                     component_bundle_configuration.parent = tracking_order.name
                     component_bundle_configuration.parenttype = "Tracking Order"
