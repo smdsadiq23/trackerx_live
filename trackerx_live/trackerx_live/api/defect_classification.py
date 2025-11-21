@@ -158,6 +158,15 @@ def get_qc_rejected_units(view="list"):
             
             item_scan_log_doc = frappe.get_doc("Item Scan Log", item.scan_log_id)
 
+            # Extract defect details as descriptive strings for backward compatibility
+            defects = []
+            for defect_row in item_scan_log_doc.defect_list:
+                # Create descriptive string: "Defect Name - Description"
+                defect_string = defect_row.defect or "Unknown Defect"
+                if defect_row.defect_description:
+                    defect_string += f" - {defect_row.defect_description}"
+                defects.append(defect_string)
+
             item_detail = {
                 "production_item": item.production_item,
                 "production_item_number": item.production_item_number,
@@ -179,7 +188,8 @@ def get_qc_rejected_units(view="list"):
                 "cell": physical_cell,
                 "operation": operation,
                 "workstation": workstation,
-                "defect_list": item_scan_log_doc.defect_list
+                "defect_list": defects,
+                "defect_count": len(defects)
             }
             
             list.append(item_detail)
