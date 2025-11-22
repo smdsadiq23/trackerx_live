@@ -24,12 +24,26 @@ def item_pass(scan_log_id, remarks=None):
             cycle_time = (logged_time - scan_log_doc.scan_time).total_seconds()
             cycle_time = round(cycle_time, 2)
 
-        # Update fields
-        scan_log_doc.logged_time = logged_time
-        scan_log_doc.log_status = "Completed"
-        scan_log_doc.status = "Pass"
-        scan_log_doc.remarks = remarks or ""
-        scan_log_doc.save()
+        # # Update fields
+        # scan_log_doc.logged_time = logged_time
+        # scan_log_doc.log_status = "Completed"
+        # scan_log_doc.status = "Pass"
+        # scan_log_doc.remarks = remarks or ""
+        # scan_log_doc.save()
+
+        frappe.db.set_value(
+            "Item Scan Log",
+            scan_log_doc.name,
+            {
+                "logged_time": logged_time,
+                "log_status": "Completed",
+                "status": "Pass",
+                "remarks": remarks or ""
+            },
+            update_modified=False,
+        )
+        # Optional: if you absolutely must guarantee persistence mid-request
+        frappe.db.commit()        
 
         production_item_doc = frappe.get_doc("Production Item", scan_log_doc.production_item)
         current_operation = scan_log_doc.operation
