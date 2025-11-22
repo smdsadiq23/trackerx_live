@@ -49,7 +49,12 @@ def _component_name_from_id(comp_id: Optional[str]) -> Optional[str]:
 
 
 class SequenceOfOpeationUtil:
-    """SOP validator with CKP-first routing and activation enforcement."""
+    """SOP validator with CKP-first routing and activation enforcement.
+
+    Enhancement: when enforcing *previous operation* under strict flow, this
+    implementation **skips any CKP Cut Kit Operations marked Production Type =
+    "Outsourced"**. Multiple consecutive outsourced steps are skipped in a loop.
+    """
 
     @staticmethod
     def validate_scan(
@@ -70,6 +75,12 @@ class SequenceOfOpeationUtil:
             if not pi:
                 return ValidationResult(False, "UNEXPECTED", _("Production Item not found: {0}").format(production_item))
 
+            # Resolve CKP once so we can consult outsourced ops list
+            ckp_name_for_pi = SequenceOfOpeationUtil._ckp_name_for_pi(
+                pi["name"], pi["production_item_number"]
+            )
+            outsourced_ckp_ops = SequenceOfOpeationUtil._outsourced_ops_for_ckp(ckp_name_for_pi)
+
             # Prefer CKP map; fall back to TO map
             opmap_rows, source = SequenceOfOpeationUtil._get_best_opmap_rows(
                 tracking_order=pi.tracking_order,
@@ -85,12 +96,11 @@ class SequenceOfOpeationUtil:
                     context={"pi": pi},
                 )
 
-            # --- PATCH START: allow tail steps that appear only as next_operation ---
+            # Allow tail steps that appear only as next_operation
             ops = {r["operation"] for r in opmap_rows if r.get("operation")}
             next_ops = {r["next_operation"] for r in opmap_rows if r.get("next_operation")}
             tail_ops = {no for no in next_ops if no and no not in ops}
             allowed_ops = ops | tail_ops
-            # --- PATCH END ---
 
             if operation not in allowed_ops:
                 return ValidationResult(
@@ -116,8 +126,14 @@ class SequenceOfOpeationUtil:
                 last_op = SequenceOfOpeationUtil._last_completed_op(pi["name"])
                 last_status = SequenceOfOpeationUtil._last_completed_status(pi["name"])
 
-                # Treat either an activation operation OR a scan with status 'Activated' as activation-complete
+                # Treat either an activation op OR a scan with status 'Activated' as activation-complete
                 last_was_activation = _is_activation_like(last_op) or (_norm(last_status) == "activated")
+
+                # Skip any CKP outsourced operations as previous steps
+                ep = expected_prev
+                while ep and _norm(ep) in outsourced_ckp_ops:
+                    ep = SequenceOfOpeationUtil._prev_op_from_map(opmap_rows, ep)
+                expected_prev = ep 
 
                 # A) Map explicitly requires Activation as previous
                 if _is_activation_like(expected_prev):
@@ -128,7 +144,7 @@ class SequenceOfOpeationUtil:
                                                 {"recent_logs": SequenceOfOpeationUtil._recent_logs(pi["name"], 5),
                                                  "map_source": source})
 
-                # B) First mapped op (no explicit previous) → require prior Activation
+                # B) First mapped op (or all previous outsourced and thus skipped) → require prior Activation
                 if expected_prev is None:
                     if not last_was_activation:
                         msg = _("Strict Operation Flow: please scan Activation before '{0}'.").format(operation)
@@ -264,6 +280,20 @@ class SequenceOfOpeationUtil:
         return None
 
     @staticmethod
+    def _outsourced_ops_for_ckp(ckp_name: Optional[str]) -> set[str]:
+        """Return set of normalized operation names from CKP child table 'Cut Kit Operations'
+        where production_type = 'Outsourced'.
+        """
+        if not ckp_name:
+            return set()
+        rows = frappe.get_all(
+            "Cut Kit Operations",
+            filters={"parent": ckp_name, "production_type": "Outsourced"},
+            fields=["operation"],
+        )
+        return { _norm(r.get("operation")) for r in rows if r.get("operation") }
+
+    @staticmethod
     def _prev_op_from_map(map_rows: List[Dict[str, Any]], target_op: str) -> Optional[str]:
         backlinks = { _norm(r.get("next_operation")): _norm(r.get("operation"))
                       for r in map_rows if r.get("next_operation") }
@@ -337,4 +367,5 @@ class SequenceOfOpeationUtil:
 
 
 def clear_opmap_cache_on_change(doc, method):
+    # No cache implemented yet; placeholder for future invalidation hooks
     pass
