@@ -146,7 +146,7 @@ def scan_item(tags, workstation, scan_source="QC", remarks=None):
                 "workstation": workstation,
             })
 
-            # ---------- Additional domain gates (kept from your flow) ----------
+            # ---------- Additional domain gates ----------
             production_item_doc = frappe.get_doc("Production Item", production_item_name)
 
             last_scan_log_doc = (
@@ -193,7 +193,7 @@ def scan_item(tags, workstation, scan_source="QC", remarks=None):
                     update_modified=False,
                 )
 
-            # ---------- Create new scan log ----------
+            # ---------- Create new scan log (Draft by design) ----------
             production_item_bc_doc = frappe.get_doc(
                 "Tracking Order Bundle Configuration", production_item_doc.bundle_configuration
             )
@@ -213,7 +213,6 @@ def scan_item(tags, workstation, scan_source="QC", remarks=None):
                     "physical_cell": physical_cell,
                     "scanned_by": frappe.session.user,
                     "scan_time": frappe.utils.now_datetime(),
-                    # "logged_time": frappe.utils.now_datetime(),
                     "status": None,
                     "log_status": "Draft",
                     "log_type": "User Scanned",
@@ -221,6 +220,24 @@ def scan_item(tags, workstation, scan_source="QC", remarks=None):
                 }
             )
             scan_log_doc.insert(ignore_permissions=True)
+
+            # ---------- BACKGROUND: create Skip-Adjusted logs if strict flow OFF ----------
+            if not int(settings.get("strict_operation_flow", 0)):
+                try:
+                    frappe.enqueue(
+                        "trackerx_live.trackerx_live.utils.skip_adjust_util.create_skip_adjusted_logs",
+                        queue="short",
+                        job_name=f"skip-adjust:{production_item_name}:{operation}",
+                        timeout=120,
+                        production_item_name=production_item_name,
+                        current_operation=operation,
+                        current_workstation=workstation,
+                        current_physical_cell=physical_cell,
+                        ts=scan_log_doc.scan_time,
+                        user=frappe.session.user,
+                    )
+                except Exception:
+                    frappe.log_error(frappe.get_traceback(), "Skip Adjusted enqueue (scan_item) failed")
 
             LOG.info({
                 "event": "scan_log_created",
