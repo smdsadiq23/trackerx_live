@@ -41,6 +41,13 @@ def count_tags(tag_numbers, ws_name):
         physical_cell = ws_info["cell_id"]
         current_workstation = ws_info["workstation"]
 
+        # settings (for strict flag)
+        try:
+            tx = frappe.get_single("TrackerX Live Settings")
+            strict_off = not int(tx.strict_operation_flow or 0)
+        except Exception:
+            strict_off = True
+
         for tag_number in tag_numbers:
             tag = frappe.get_all("Tracking Tag", filters={"tag_number": tag_number}, fields=["name"])
             if not tag:
@@ -73,7 +80,7 @@ def count_tags(tag_numbers, ws_name):
                     "tag": tag_number,
                     "reason": sop.get("reason") or "SOP_BLOCK",
                     "message": sop.get("message") or "Scan not allowed at this operation",
-                    "expected_prev": sop.get("expected_prev"),   # e.g., "Stitching"
+                    "expected_prev": sop.get("expected_prev"),
                     "old_logs": sop.get("old_logs"),
                 })
                 continue
@@ -114,6 +121,24 @@ def count_tags(tag_numbers, ws_name):
             new_scan_log.production_item_type = production_item_doc.type
             new_scan_log.insert()
 
+            # BACKGROUND: Skip-Adjusted back-fill when strict flow OFF
+            if strict_off:
+                try:
+                    frappe.enqueue(
+                        "trackerx_live.trackerx_live.utils.skip_adjust_util.create_skip_adjusted_logs",
+                        queue="short",
+                        job_name=f"skip-adjust:{production_item_doc.name}:{current_operation}",
+                        timeout=120,
+                        production_item_name=production_item_doc.name,
+                        current_operation=current_operation,
+                        current_workstation=current_workstation,
+                        current_physical_cell=physical_cell,
+                        ts=now_ts,
+                        user=frappe.session.user,
+                    )
+                except Exception:
+                    frappe.log_error(frappe.get_traceback(), "Skip Adjusted enqueue (count) failed")
+
             created_logs.append({"tag": tag_number, "log": new_scan_log.name})
 
             qty = production_item_doc.quantity or 0
@@ -137,17 +162,16 @@ def count_tags(tag_numbers, ws_name):
             if comp_name:
                 current_components_map[comp_name] = current_components_map.get(comp_name, 0) + qty
 
-        # aggregates (no exception if 0; return precise reason)
+        # aggregates
         today_info = get_counted_info(ws_name, "today")
         current_hour_info = get_counted_info(ws_name, "current_hour")
 
         frappe.db.commit()
 
         if not created_logs:
-            # Build a targeted top-level message for SOP blocks
-            sop_blocks = [e for e in errors if e.get("reason", "").upper() in {"NOT_IN_ROUTE", "PREV_OP_MISSED", "SOP_BLOCK"}]
+            # Build a targeted message for SOP blocks
+            sop_blocks = [e for e in errors if (e.get("reason") or "").upper() in {"NOT_IN_ROUTE", "PREV_OP_MISSED", "SOP_BLOCK", "STRICT_PREV_REQUIRED"}]
             if sop_blocks:
-                # If most errors are SOP related, craft a clear message listing expected previous ops (deduped)
                 expected_prev = sorted({e.get("expected_prev") for e in sop_blocks if e.get("expected_prev")})
                 hint = f" Previous operation expected: {', '.join(expected_prev)}." if expected_prev else ""
                 return {
@@ -161,7 +185,7 @@ def count_tags(tag_numbers, ws_name):
                     "errors_info": errors,
                 }
 
-            # Non-SOP failures (e.g., tag not found/linked)
+            # Non-SOP failures
             return {
                 "status": "error",
                 "message": _("No bundles/units were counted due to validation errors."),
@@ -209,4 +233,3 @@ def count_tags(tag_numbers, ws_name):
         frappe.log_error(frappe.get_traceback(), "count_tags() error")
         frappe.local.response.http_status_code = 500
         return {"status": "error", "message": _("Unexpected error while counting tags")}
-

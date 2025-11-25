@@ -172,11 +172,17 @@ doc_events = {
         "before_cancel": "trackerx_live.hook.bundle_configuration.cuttingx_bundle_configuration_before_cancel",
         "on_cancel": "trackerx_live.hook.bundle_configuration.cuttingx_bundle_configuration_before_on_cancel",
         "before_delete": "trackerx_live.hook.bundle_configuration.cuttingx_bundle_configuration_before_delete"
-    }
-    # "Cut Kit Plan": {
-    #     "on_submit": "trackerx_live.hook.cut_kit_plan.cuttingx_cut_kit_plan_on_submit"
-       
-    # }
+    },
+    "Operation Map": {
+        "after_insert": "trackerx_live.trackerx_live.utils.sequence_of_operation.clear_opmap_cache_on_change",
+        "on_update":    "trackerx_live.trackerx_live.utils.sequence_of_operation.clear_opmap_cache_on_change",
+        "on_trash":     "trackerx_live.trackerx_live.utils.sequence_of_operation.clear_opmap_cache_on_change",
+    },
+    "Tracking Order": {
+        "after_insert": "trackerx_live.trackerx_live.utils.sequence_of_operation.clear_opmap_cache_on_change",
+        "on_update":    "trackerx_live.trackerx_live.utils.sequence_of_operation.clear_opmap_cache_on_change",
+        "on_trash":     "trackerx_live.trackerx_live.utils.sequence_of_operation.clear_opmap_cache_on_change",
+    },
 }
 
 
