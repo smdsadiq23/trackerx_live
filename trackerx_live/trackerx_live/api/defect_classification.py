@@ -1,447 +1,546 @@
-import frappe
-import json
-from frappe.utils import now_datetime
+"""
+QC Production Item Management APIs
+File: trackerx_live/api/qc_management.py
 
-from trackerx_live.trackerx_live.utils.trackerx_live_settings_util import TrackerXLiveSettings
+This module provides three APIs for QC supervisors to manage production items
+with QC Reject/Recut statuses.
+"""
+
+import frappe
+from frappe import _
+from frappe.utils import now_datetime
+from functools import wraps
+import trackerx_live.trackerx_live.utils.tracking_tag_util as tracking_tag_util
+
+
+# Role-based access control decorator
+def require_qc_roles(allowed_roles=None):
+    """
+    Decorator to restrict API access to specific roles
+    Default roles: QC Head, QC Supervisor, Supervisor
+    """
+    if allowed_roles is None:
+        allowed_roles = ["QC Head", "QC Supervisor", "Supervisor"]
+    
+    def decorator(fn):
+        @wraps(fn)
+        def wrapper(*args, **kwargs):
+            user = frappe.session.user
+            user_roles = frappe.get_roles(user)
+            
+            # Check if user has any of the required roles
+            has_access = any(role in user_roles for role in allowed_roles)
+            
+            if not has_access:
+                frappe.throw(
+                    _("Access Denied. Required roles: {}").format(", ".join(allowed_roles)),
+                    frappe.PermissionError
+                )
+            
+            return fn(*args, **kwargs)
+        return wrapper
+    return decorator
+
 
 @frappe.whitelist()
-def log_defective_units(scan_id=None, defective_units=None, device_id=None):
+@require_qc_roles()
+def get_qc_rejected_units(view="list"):
     """
-     Defect Logging Flow with Defect Type:
-      - Accepts scan_id, defect_type (default: QC Rework), device_id (optional), and defective_units
-      - Handles both Component and Unit flows,
-      -Defect Logging Flow:
-      - If DUT OFF/component flow : Parent Item Scan Log = Fail + Completed, attach defects to parent
-      - If DUT ON/Unit flow : Parent Item Scan Log = Fail + Completed (no defects on parent)
-                    For each defective unit:
-                      - Create Production Item (copy parent fields)
-                      - Assign Production Item Number with -001, -002 ...
-                      - Status = In Production
-                      - tracking_status & source = "Defect Unit Tagging"
-                      - Create Bundle Configuration (once for all units)
-                      - Create Production Item Tag Map
-                     - Create Item Scan Log (Fail + Completed) with defects
-                    Defect Logging Flow with Defect Type:
-                        - Accepts scan_id, device_id (optional), and defective_units
-                        - defect_type is taken from each defective unit (default: QC Rework)
-                        - Handles both Component and Unit flows
+    API 1: List all Production Items with QC Reject/Recut status
+    Grouped by: Physical Cell -> Current Operation -> Current Workstation
+    
+    Returns:
+        dict: Hierarchical structure with counts at each level
     """
-
     try:
-        if not (scan_id and defective_units is not None):
+        # Query to get production items with QC Reject or QC Recut status with real data
+        query = """
+            SELECT
+                pi.name as production_item,
+                pi.production_item_number,
+                pi.tracking_order,
+                pi.bundle_configuration,
+                pi.component,
+                pi.size,
+                pi.quantity,
+                pi.status as production_status,
+                pi.current_operation,
+                pi.current_workstation,
+                pi.device_id,
+                pi.tracking_tag,
+                isl.name as scan_log_id,
+                isl.physical_cell,
+                isl.operation,
+                isl.workstation,
+                isl.status as scan_status,
+                isl.scan_time,
+                isl.scanned_by,
+                isl.remarks,
+
+                -- OPTIMIZED: Real data fields (replacing hardcoded values)
+                COALESCE(soi.custom_style, 'N/A') as style,
+                COALESCE(soi.custom_color, 'N/A') as color,
+                COALESCE(so.name, 'N/A') as so_number,
+                COALESCE(soi.custom_lineitem, 'N/A') as line_item_number
+
+            FROM
+                `tabProduction Item` pi
+            INNER JOIN
+                `tabItem Scan Log` isl ON pi.last_scan_log = isl.name
+
+            -- OPTIMIZED: Extended JOINs to fetch real data
+            LEFT JOIN
+                `tabTracking Order Bundle Configuration` tbc ON tbc.name = pi.bundle_configuration
+            LEFT JOIN
+                `tabWork Order` wo ON wo.name = tbc.work_order
+            LEFT JOIN
+                `tabSales Order` so ON so.name = wo.sales_order
+            LEFT JOIN
+                `tabSales Order Item` soi ON soi.parent = wo.sales_order
+                    AND soi.custom_size = pi.size
+
+            WHERE
+                pi.status = 'In Production'
+                AND isl.status IN ('QC Rejected', 'QC Recut')
+                AND isl.log_status = 'Completed'
+            ORDER BY
+                isl.physical_cell, isl.operation, isl.workstation
+        """
+        
+        items = frappe.db.sql(query, as_dict=True)
+
+        data = None
+        list = []
+        
+        if not items:
+            return {
+                "success": True,
+                "message": "No items found with QC Reject/Recut status",
+                "data": [],
+                "total_count": 0
+            }
+        
+        # Build hierarchical structure
+        grouped_data = {}
+        total_count = 0
+        
+        for item in items:
+            physical_cell = item.physical_cell or "Unassigned"
+            operation = item.operation or "No Operation"
+            workstation = item.workstation or "No Workstation"
+            
+            # Initialize physical cell level
+            if physical_cell not in grouped_data:
+                grouped_data[physical_cell] = {
+                    "count": 0,
+                    "operations": {}
+                }
+            
+            # Initialize operation level
+            if operation not in grouped_data[physical_cell]["operations"]:
+                grouped_data[physical_cell]["operations"][operation] = {
+                    "count": 0,
+                    "workstations": {}
+                }
+            
+            # Initialize workstation level
+            if workstation not in grouped_data[physical_cell]["operations"][operation]["workstations"]:
+                grouped_data[physical_cell]["operations"][operation]["workstations"][workstation] = {
+                    "count": 0,
+                    "items": []
+                }
+            
+            # Add item details at workstation level
+            active_tags = tracking_tag_util.get_tags_by_production_item(item.production_item)
+            tracking_tag = None
+            if active_tags:
+                tracking_tag = active_tags[0]
+            
+            item_scan_log_doc = frappe.get_doc("Item Scan Log", item.scan_log_id)
+
+            # Extract defect details as structured objects
+            defects = []
+            for defect_row in item_scan_log_doc.defect_list:
+                # Use defect_description as name if name is null/empty
+                name_value = defect_row.name if hasattr(defect_row, 'name') and defect_row.name else defect_row.defect_description
+
+                defects.append({
+                    "name": name_value,
+                    "defect": defect_row.defect,
+                    "defect_type": defect_row.defect_type,
+                    "defect_code": defect_row.defect_code,
+                    "defect_description": defect_row.defect_description,
+                    "severity": defect_row.severity,
+                    "defect_category": defect_row.defect_category
+                })
+
+            item_detail = {
+                "production_item": item.production_item,
+                "production_item_number": item.production_item_number,
+                "tracking_order": item.tracking_order,
+                "component": item.component,
+                "size": item.size,
+                "quantity": item.quantity,
+                "device_id": item.device_id,
+                "tracking_tag": tracking_tag,
+                "scan_status": item.scan_status,
+                "scan_time": str(item.scan_time) if item.scan_time else None,
+                "scanned_by": item.scanned_by,
+                "remarks": item.remarks,
+                "scan_log_id": item.scan_log_id,
+                "style": item.style,
+                "color": item.color,
+                "so_number": item.so_number,
+                "line_item_number": item.line_item_number,
+                "cell": physical_cell,
+                "operation": operation,
+                "workstation": workstation,
+                "defect_list": defects
+            }
+            
+            list.append(item_detail)
+            grouped_data[physical_cell]["operations"][operation]["workstations"][workstation]["items"].append(item_detail)
+            
+            # Update counts
+            grouped_data[physical_cell]["operations"][operation]["workstations"][workstation]["count"] += 1
+            grouped_data[physical_cell]["operations"][operation]["count"] += 1
+            grouped_data[physical_cell]["count"] += 1
+            total_count += 1
+        
+        if view == "tree":
+            data = grouped_data
+        else:
+            data = list
+        return {
+            "success": True,
+            "message": f"Found {total_count} items with QC Reject/Recut status",
+            "data": data,
+            "total_count": total_count,
+            "timestamp": now_datetime()
+        }
+    
+    except frappe.ValidationError as e:
+        frappe.local.response.http_status_code = 400
+        frappe.db.rollback()
+        return {"status": "error", "message": str(e)}
+    except Exception as e:
+        frappe.local.response.http_status_code = 500
+        frappe.log_error(message=str(e), title="QC Defective Items Grouped API Error")
+        return {
+            "success": False,
+            "message": f"Error retrieving data: {str(e)}",
+            "data": {}
+        }
+
+
+@frappe.whitelist()
+@require_qc_roles()
+def scan_qc_rejected_item(tag):
+    """
+    API 2: Validate and retrieve production item with QC Reject/Recut status
+    
+    Args:
+        production_item_name (str): Name/ID of the production item
+    
+    Returns:
+        dict: Production item details, scan log info, and defect details
+    """
+    try:
+
+        production_item_name = tracking_tag_util.get_active_production_item_by_tag(tag)
+        if not production_item_name:
             frappe.throw(
-                f"Missing required parameters: scan_id, defective_units",
+                f"No item is activated against the the tag number {tag}, Contact supervisor", 
                 frappe.ValidationError
             )
 
+        # Check if production item exists
+        if not frappe.db.exists("Production Item", production_item_name):
+            frappe.throw(f"Production Item '{production_item_name}' not found", frappe.ValidationError)
+
+        
+        # Get production item details
+        prod_item = frappe.get_doc("Production Item", production_item_name)
+        
+        # Check if last_scan_log exists
+        if not prod_item.last_scan_log:
+            frappe.throw("No scan log found for this production item",frappe.ValidationError)
+
+        
+        # Get scan log details
+        scan_log = frappe.get_doc("Item Scan Log", prod_item.last_scan_log)
+        
+        # Validate status
+        if scan_log.status not in ["QC Rejected", "QC Recut"]:
+            frappe.throw(f"Item status is '{scan_log.status}', not QC Rejected or QC Recut",frappe.ValidationError)
+
+        
+        # Get defect details
+        defects = []
+        for defect_row in scan_log.defect_list:
+            defects.append({
+                "defect": defect_row.defect,
+                "defect_type": defect_row.defect_type,
+                "defect_code": defect_row.defect_code,
+                "defect_description": defect_row.defect_description,
+                "severity": defect_row.severity,
+                "defect_category": defect_row.defect_category
+            })
+        
+        # Prepare response
+        response_data = {
+            "production_item": {
+                "name": prod_item.name,
+                "production_item_number": prod_item.production_item_number,
+                "tracking_order": prod_item.tracking_order,
+                "bundle_configuration": prod_item.bundle_configuration,
+                "component": prod_item.component,
+                "size": prod_item.size,
+                "quantity": prod_item.quantity,
+                "status": prod_item.status,
+                "current_operation": prod_item.current_operation,
+                "next_operation": prod_item.next_operation,
+                "current_workstation": prod_item.current_workstation,
+                "next_workstation": prod_item.next_workstation,
+                "device_id": prod_item.device_id,
+                "tracking_tag": prod_item.tracking_tag,
+                "physical_cell": prod_item.physical_cell,
+                "type": prod_item.type
+            },
+            "scan_log": {
+                "name": scan_log.name,
+                "physical_cell": scan_log.physical_cell,
+                "operation": scan_log.operation,
+                "workstation": scan_log.workstation,
+                "status": scan_log.status,
+                "scan_time": str(scan_log.scan_time) if scan_log.scan_time else None,
+                "logged_time": str(scan_log.logged_time) if scan_log.logged_time else None,
+                "scanned_by": scan_log.scanned_by,
+                "remarks": scan_log.remarks,
+                "log_status": scan_log.log_status,
+                "log_type": scan_log.log_type,
+                "dut": scan_log.dut
+            },
+            "defects": defects,
+            "defect_count": len(defects)
+        }
+        
+        return {
+            "success": True,
+            "message": "Production item validated successfully",
+            "data": response_data,
+            "timestamp": now_datetime()
+        }
+    
+    except frappe.ValidationError as e:
+        frappe.local.response.http_status_code = 400
+        frappe.db.rollback()
+        return {"status": "error", "message": str(e)}
+    except Exception as e:
+        frappe.local.response.http_status_code = 400
+        frappe.db.rollback()
+        frappe.log_error(message=str(e), title="Validate QC Defective Item API Error")
+        return {
+            "success": False,
+            "message": f"Error validating item: {str(e)}",
+            "data": None
+        }
+
+
+@frappe.whitelist()
+@require_qc_roles()
+def reclassify(production_item_name, defective_units):
+    """
+    API 3: Review and modify the status of production items
+    Creates new scan log entries and marks old ones as cancelled
+    
+    Args:
+        production_item_name (str): Name/ID of the production item
+        defective_units (list): List of dicts containing:
+            - defects: List of defect objects
+            - status: New status (SP Rework, SP Pass, SP Reject, SP Recut)
+            - remarks: Optional remarks
+    
+    Returns:
+        dict: Success status and created scan log details
+    """
+    try:
+        # Parse defective_units if it's a string (from API call)
+        import json
         if isinstance(defective_units, str):
             defective_units = json.loads(defective_units)
-
-        # Fetch parent scan log + production item
-        parent_scan = frappe.get_doc("Item Scan Log", scan_id)
-        parent_prod_name = parent_scan.get("production_item")
-        if not parent_prod_name:
-            frappe.throw(
-                f"Parent scan does not have linked Production Item",
-                frappe.ValidationError
-            )
-            
-
-        parent_prod = frappe.get_doc("Production Item", parent_prod_name)
-        prod_type = (parent_prod.get("type") or "").strip()
-
-        # Update parent scan log (status fixed for now)
-        # Take defect_type from first unit, if available
-        first_defect_type = (defective_units[0].get("defect_type") or "QC Rework").strip()
-        parent_scan.status = first_defect_type
-        parent_scan.logged_time = now_datetime()
-        parent_scan.log_type = "User Scanned"
-        parent_scan.remarks = f"{len(defective_units)} defective units received"
-        parent_scan.log_status = "Completed"
-        parent_scan.set("defect_list", [])
-
-        parent_bc = frappe.get_doc("Tracking Order Bundle Configuration", parent_prod.get("bundle_configuration"))
-
-
         
-        is_dut_on = parent_bc.production_type == "Bundle" and TrackerXLiveSettings.is_dut_on(parent_prod.type)
-        is_partial_bundle_allowed =  parent_bc.production_type == "Bundle" and  TrackerXLiveSettings.is_partial_bundle_enabled(parent_prod.type)
-        
-        parent_scan.dut = "ON" if is_dut_on else "OFF"
-        
-        # DUT is OFF
-        ''' add all the defective units against the same bundle '''
-        if not is_dut_on:
-            for unit in defective_units:
-                unit_defect_type = (unit.get("defect_type") or "QC Rework").strip()
-                for d in unit.get("defects", []):
-                    defect_id = d.get("defectid")
-                    if not defect_id:
-                        continue
-                    if frappe.db.exists("Tracking Order Defect Master", defect_id):
-                        defect_doc = frappe.get_doc("Tracking Order Defect Master", defect_id)
-                        parent_scan.append("defect_list", {
-                            "defect": defect_doc.name,
-                            "defect_type": unit_defect_type
-                        })
-            parent_scan.remarks = "DUT is Off, so defective units logged on the same parent bundle"
-            parent_scan.save(ignore_permissions=True)
-            frappe.db.commit()
+        # Validate production item exists
+        if not frappe.db.exists("Production Item", production_item_name):
             return {
-                "status": "success",
-                "dut_enabled": False,
-                "scan_log_id": parent_scan.name,
-                "message": "Parent scan updated and defects attached (Component Flow).",
-                "total_units": len(defective_units),
-                "debug": f"bc type: {parent_bc.type}, parent prod type: {parent_prod.type}, is dut on: {is_dut_on}, partial bundle: {is_partial_bundle_allowed}"
+                "success": False,
+                "message": f"Production Item '{production_item_name}' not found"
             }
-
-        # DUT On
-        else:
-            ''' DUT is ON so add the defective units for each of the units seperatly'''
-            parent_scan.remarks = f"DUT was ON, so defective units logged on the diff child units, parital bundle config: {is_partial_bundle_allowed} "
-            parent_scan.status = "DUT Parent Defect"
-            parent_scan.save(ignore_permissions=True)
-            created = []
-
-            parent_number = parent_prod.get("production_item_number") or parent_prod.name
+        
+        # Get production item
+        prod_item = frappe.get_doc("Production Item", production_item_name)
+        
+        # Validate last scan log exists
+        if not prod_item.last_scan_log:
+            return {
+                "success": False,
+                "message": "No scan log found for this production item"
+            }
+        
+        # Get old scan log
+        old_scan_log = frappe.get_doc("Item Scan Log", prod_item.last_scan_log)
+        
+        # Validate old scan log status
+        if old_scan_log.status not in ["QC Rejected", "QC Recut"]:
+            frappe.throw(f"Item status is '{old_scan_log.status}', not QC Rejected or QC Recut", frappe.ValidationError)
             
-            existing = frappe.get_all(
-                "Production Item",
-                filters={"production_item_number": ["like", f"{parent_number}-%"]},
-                fields=["production_item_number"]
-            )
-            existing_suffix = [
-                int(x["production_item_number"].split("-")[-1])
-                for x in existing if "-" in x["production_item_number"]
-            ]
-            seq = max(existing_suffix) + 1 if existing_suffix else 1
-
-            # Check if the bundle configuration is already created from this parent bundle parent_production_item
-            frappe.get_doc("Tracking Order Bundle Configuration", parent_prod.get("bundle_configuration"))
-            prev_child_bc_id = frappe.db.get_value('Tracking Order Bundle Configuration', {'parent_production_item': parent_prod.name}, 'name')
-
-            if prev_child_bc_id:
-                child_bc = frappe.get_doc("Tracking Order Bundle Configuration", prev_child_bc_id)
-            else:
-                child_bc = frappe.get_doc({
-                    "doctype": "Tracking Order Bundle Configuration",
-                    "bc_name": parent_prod.get("bundle_configuration"),
-                    "size": parent_prod.get("size"),
-                    "bundle_quantity": 1,
-                    "number_of_bundles": parent_prod.get("quantity") or 1,
-                    "production_type": "Single Unit",
-                    "parent": parent_prod.get("tracking_order"),
-                    "parenttype": "Tracking Order",
-                    "parentfield": "bundle_configurations",
-                    "source": "Defective Unit Tagging",
-                    "work_order": parent_bc.work_order,
-                    "sales_order": parent_bc.sales_order,
-                    "shade": parent_bc.shade,
-                    "parent_production_item": parent_prod.name
+        
+        # Validate new status
+        valid_statuses = ["SP Rework", "SP Pass", "SP Rejected", "SP Recut"]
+        defective_unit = defective_units[0]
+        #TODO currently supporting only for DUT on so only one unit classfication no bundle classfication, so picking the only one obhect
+        if defective_unit.get("status") not in valid_statuses:
+            frappe.throw(f"Invalid status. Must be one of: {', '.join(valid_statuses)}", frappe.ValidationError)
+        
+        # Start transaction
+        frappe.db.begin()
+        
+        try:
+            # Mark old scan log as cancelled
+            old_scan_log.log_status = "SP Override"
+            old_scan_log.remarks = f"Overriden by {frappe.session.user} for SP review. Original remarks: {old_scan_log.remarks or 'None'}"
+            old_scan_log.save(ignore_permissions=True)
+            
+            # Create new scan log
+            new_scan_log = frappe.get_doc({
+                "doctype": "Item Scan Log",
+                "production_item": prod_item.name,
+                "operation": old_scan_log.operation,
+                "workstation": old_scan_log.workstation,
+                "physical_cell": old_scan_log.physical_cell,
+                "scanned_by": frappe.session.user,
+                "scan_time": old_scan_log.scan_time,
+                "logged_time": old_scan_log.logged_time,
+                "status": defective_unit.get("status"),
+                "log_status": "Completed",
+                "log_type": "User Scanned",
+                "production_item_type": old_scan_log.production_item_type,
+                "dut": old_scan_log.dut,
+                "device_id": old_scan_log.device_id,
+                "remarks": defective_unit.get("remarks", f"SP Review by {frappe.session.user}")
+            })
+            
+            # Add defects
+            defects = defective_unit.get("defects", [])
+            for defect in defects:
+                new_scan_log.append("defect_list", {
+                    "defect": defect.get("defect"),
+                    "defect_type": defect.get("defect_type"),
+                    "defect_code": defect.get("defect_code"),
+                    "defect_description": defect.get("defect_description"),
+                    "severity": defect.get("severity"),
+                    "defect_category": defect.get("defect_category")
                 })
-                child_bc.insert(ignore_permissions=True)
             
-            child_bc_name = child_bc.name
-
-            child_prod_items = []
-            for unit in defective_units:
-                unit_defect_type = (unit.get("defect_type") or "QC Rework").strip()
-
-                tag_value = unit.get("tag") or unit.get("tag_number")
-                if not tag_value:
-                    frappe.throw(
-                        f"Missing tag number for defective unit. User must provide tag.",
-                        frappe.ValidationError
-                    )
-
-                tag_name = frappe.db.get_value("Tracking Tag", {"tag_number": tag_value}, "name")
-
-                if not tag_name:
-                    try:
-                        tag_doc = frappe.get_doc({
-                            "doctype": "Tracking Tag",
-                            "tag_number": tag_value,
-                            "tag_type": unit.get("tag_type") or "Unknown",
-                            "status": "Active",
-                            "activation_time": now_datetime(),
-                            "last_used_on": now_datetime(),
-                            "remarks": f"Auto-created from defective unit tagging for {parent_number}",
-                            "activation_source": "App"
-                        })
-                        tag_doc.insert(ignore_permissions=True)
-                        tag_name = tag_doc.name
-                    except frappe.DuplicateEntryError:
-                        frappe.db.rollback()
-                        tag_name = frappe.db.get_value("Tracking Tag", {"tag_number": tag_value}, "name")
-
-                if not tag_name:
-                    frappe.throw(
-                        f"Failed to find or create Tracking Tag for value: {tag_value}",
-                        frappe.ValidationError
-                    )
-
-                child_prod_number = f"{parent_number}-{seq:03d}"
-                while frappe.db.exists("Production Item", {"production_item_number": child_prod_number}):
-                    seq += 1
-                    child_prod_number = f"{parent_number}-{seq:03d}"
-
-                new_prod_fields = {
-                    "doctype": "Production Item",
-                    "production_item_number": child_prod_number,
-                    "tracking_order": parent_prod.get("tracking_order"),
-                    "bundle_configuration": child_bc_name,
-                    "tracking_tag": tag_name,
-                    "component": parent_prod.get("component"),
-                    "device_id": unit.get("device_id") or device_id or parent_prod.get("device_id"),
-                    "size": parent_prod.get("size"),
-                    "quantity": 1,
-                    "status": "In Production",
-                    "current_operation": parent_prod.get("current_operation"),
-                    "next_operation": parent_prod.get("next_operation"),
-                    "current_workstation": parent_prod.get("current_workstation"),
-                    "next_workstation": parent_prod.get("next_workstation"),
-                    "source": "Defective Unit Tagging",
-                    "tracking_status": "Active" if is_partial_bundle_allowed else "Defective Unit Tagging", 
-                    "unlinked_source": None,
-                    "type": parent_prod.get("type"),
-                    "physical_cell": "",
-                    "last_scan_log": None
+            new_scan_log.insert(ignore_permissions=True)
+            
+            # Update production item with new scan log
+            prod_item.last_scan_log = new_scan_log.name
+            prod_item.save(ignore_permissions=True)
+            
+            # Commit transaction
+            frappe.db.commit()
+            
+            return {
+                "success": True,
+                "message": "Status updated successfully",
+                "data": {
+                    "old_scan_log": old_scan_log.name,
+                    "new_scan_log": new_scan_log.name,
+                    "new_status": new_scan_log.status,
+                    "production_item": prod_item.name,
+                    "defect_count": len(defects),
+                    "updated_by": frappe.session.user,
+                    "updated_time": str(now_datetime())
                 }
-                new_prod = frappe.get_doc(new_prod_fields)
-                new_prod.insert(ignore_permissions=True)
-                child_prod_items.append(new_prod)
-
-                pi_tag_map = frappe.get_doc({
-                    "doctype": "Production Item Tag Map",
-                    "production_item": new_prod.name,
-                    "tracking_tag": tag_name,
-                    "linked_on": now_datetime(),
-                    "is_active": 1,
-                })
-                pi_tag_map.insert(ignore_permissions=True)
-
-                child_scan = frappe.get_doc({
-                    "doctype": "Item Scan Log",
-                    "production_item": new_prod.name,
-                    "status": unit_defect_type,
-                    "logged_time": now_datetime(),
-                    "log_status": "Completed",
-                    "log_type": "User Scanned",
-                    "remarks": f"Auto-created defective unit ({unit_defect_type})",
-                    "scanned_by": frappe.session.user,
-                    "scan_time": now_datetime(),
-                    "workstation": parent_scan.workstation,
-                    "operation": parent_scan.operation,
-                    "physical_cell": parent_scan.physical_cell
-                })
-
-                for d in unit.get("defects", []):
-                    defect_id = d.get("defectid")
-                    if not defect_id:
-                        continue
-                    if frappe.db.exists("Tracking Order Defect Master", defect_id):
-                        defect_doc = frappe.get_doc("Tracking Order Defect Master", defect_id)
-                        child_scan.append("defect_list", {
-                            "defect": defect_doc.name,
-                            "defect_type": defect_doc.defect_type,
-                            "defect_code": defect_doc.defect_code,
-                            "defect_description": defect_doc.defect_description,
-                            "severity": defect_doc.severity,
-                            "defect_category": defect_doc.defect_category
-                        })
-                    else:
-                        child_scan.append("defect_list", {
-                            "defect": defect_id
-                        })
-                child_scan.insert(ignore_permissions=True)
-
-                new_prod.last_scan_log = child_scan.name
-                new_prod.save()
-
-                created.append({
-                    "production_item": new_prod.name,
-                    "production_item_number": new_prod.get("production_item_number"),
-                    "tracking_tag": tag_value,
-                    "device_id": unit.get("device_id") or device_id or parent_prod.get("device_id"),
-                    "item_scan_log": child_scan.name
-                })
-
-                seq += 1
-
-            if is_partial_bundle_allowed:
-                ''' Partial bundle is enabled, so reduced the bundles to good units and mark them as passed '''
-                reduced_the_bundle_to_good_units_bundle(parent_scan, parent_prod, parent_bc, defective_units, is_dut_on, child_prod_items)
-
-            frappe.db.commit()
-            return {
-                "status": "success",
-                "dut_enabled": True,
-                "parent_scan_log": parent_scan.name,
-                "total_units": len(defective_units),
-                "created_units": created,
-                "message": "Unit flow executed successfully"
             }
-
-    except frappe.ValidationError as e:
-        frappe.db.rollback()
-        frappe.log_error(frappe.get_traceback(), "log_defective_units() error")
-        frappe.local.response.http_status_code = 400
-        return {"status": "error", "message": str(e)} 
-    except Exception as e:
-        frappe.db.rollback()
-        frappe.log_error(frappe.get_traceback(), "log_defective_units() error")
-        frappe.local.response.http_status_code = 500
-        return {"status": "error", "message": str(e)} 
-
-def reduced_the_bundle_to_good_units_bundle(parent_scan, parent_prod, parent_bc, defective_units, is_dut_on, unit_child_prod_items):
-    # If partial bundle is enabled then reduce the parent into Good units and defective units as seperate scannable units
-    reduced_qty = parent_bc.bundle_quantity - len(defective_units)
-
-    mappings = frappe.get_all(
-        "Production Item Tag Map",
-        filters={"production_item": parent_prod.name, "is_active": True},
-        fields=["name", "tracking_tag"]
-    )
-
-    if reduced_qty > 0:
         
-        #create new parent reduced bc
-        new_parent_bc = frappe.copy_doc(parent_bc)
-        new_parent_bc.bundle_quantity = reduced_qty
-        new_parent_bc.number_of_bundles = 1
-        new_parent_bc.production_type = "Bundle"
-        new_parent_bc.parent_bundle_configuration = parent_bc.name
-        new_parent_bc.source = "Partial Bundle"
-        new_parent_bc.activation_status = "Completed"
-        new_parent_bc.insert(ignore_permissions=True)
-
-        
-        # create parent prod item for good units
-        good_unit_parent_prod_item = frappe.copy_doc(parent_prod)
-        good_unit_parent_prod_item.bundle_configuration = new_parent_bc
-        good_unit_parent_prod_item.quantity = reduced_qty
-        good_unit_parent_prod_item.source = "Partial Bundle"
-        good_unit_parent_prod_item.tracking_status = ""
-        good_unit_parent_prod_item.insert(ignore_permissions=True)
-
-        
-        #link the tag to this new item
-        for mapping in mappings:
-            new_bundle_map = frappe.new_doc("Production Item Tag Map")
-            new_bundle_map.production_item = good_unit_parent_prod_item.name
-            new_bundle_map.tracking_tag = mapping.get("tracking_tag")
-            new_bundle_map.linked_on = frappe.utils.now_datetime()
-            new_bundle_map.is_active=True 
-            new_bundle_map.activated_source = "Partial Bundle"
-            new_bundle_map.deactivated_source = None
-            new_bundle_map.insert(ignore_permissions=True)
+        except Exception as e:
+            # Rollback on error
+            frappe.db.rollback()
+            raise e
     
-        #TODO
-        #add the item scan log in the current operaiotn as pass for this reduced prod item
-        item_scan_log = frappe.new_doc("Item Scan Log")
-        item_scan_log.production_item = good_unit_parent_prod_item.name
-        item_scan_log.workstation = parent_scan.workstation
-        item_scan_log.operation = parent_scan.operation
-        item_scan_log.physical_cell = parent_scan.physical_cell
-        item_scan_log.scanned_by = parent_scan.scanned_by
-        item_scan_log.scan_time = parent_scan.scan_time
-        item_scan_log.logged_time = frappe.utils.now_datetime()
-        item_scan_log.status = "Pass"
-        item_scan_log.log_status = "Completed"
-        item_scan_log.log_type = "User Scanned"
-        item_scan_log.remarks = None
-        item_scan_log.defect_list = []
-        item_scan_log.production_item_type = parent_scan.production_item_type
-        item_scan_log.dut = "ON" if is_dut_on else "OFF"
-        item_scan_log.device_id = parent_scan.device_id
-        item_scan_log.insert(ignore_permissions=True)
-
-        # add information into swith log
-        all_child_items = unit_child_prod_items.copy()
-        all_child_items.append(new_parent_bc)
-
-        parent_production_items = [parent_prod]
-        child_production_items = all_child_items
-        switch_log = frappe.new_doc("Switch Log")
-        switch_log.switch_type = "Partial Bundle"
-        switch_log.from_production_items = parent_production_items
-        switch_log.to_production_items = child_production_items
-        switch_log.switched_on= frappe.utils.now_datetime()
-        switch_log.switched_by = frappe.session.user
-        switch_log.remarks = "Partial bundle reduce"
-        switch_log.insert(ignore_permissions=True)
+    except Exception as e:
+        frappe.local.response.http_status_code = 400
+        frappe.db.rollback()
+        frappe.log_error(message=str(e), title="Review and Update QC Status API Error")
+        return {
+            "success": False,
+            "message": f"{str(e)}"
+        }
 
 
-
-    #update status of the old parent prod
-    parent_prod.status = "Switched"
-    parent_prod.tracking_status = "Unlinked"
-    parent_prod.save()
-
-    #unlink the tag from the old mapping
-    for mapping in mappings:
-        parent_prod_mapping = frappe.get_doc("Production Item Tag Map", mapping.name)
-        parent_prod_mapping.is_active=False
-        parent_prod_mapping.deactivated_source = "Partial Bundle Unlink"
-        parent_prod_mapping.save()
-
-
-  
-
+# Additional utility function for bulk operations
 @frappe.whitelist()
-def unit_scan(production_item_id=None, scan_id=None, unit_tag=None, existing_defective_units=[]):
-    try:
-        if not scan_id or not unit_tag:
-            frappe.throw(
-                f"Oops something went wrong from our end, Please contact system admin, required info empty"
-            )
-        #TODO
-        #Check if the unit tag already used for any, if used then it must be used as DUT tag from this bundle itself, otherwise throw error
-        tag = frappe.db.get_value(
-            "Tracking Tag",
-            {"tag_number": unit_tag},
-            ["name"],
-            as_dict=True
-        )
-
-        if not tag:
-            return "Success"
-
-        tag_map = frappe.db.get_value(
-            "Production Item Tag Map",
-            {"tracking_tag": tag.name, "is_active": True},
-            ["name", "is_active", "production_item"],
-            as_dict=True
-        )
-
-        if not tag_map:
-            return "Success"
-        
-        
-
-
-
-
-
-
-        #TODO
-        #If its the new tag then it must not create more unit tags than the bundle quantity, use existing defective units (local) and existing db together to verify
-
-        #TODO
-        #if all the above validations pass, then just return as valid possible item, we must return item number of this tag, if new possible item number for now 
-
-        return "Success"
-
-    except frappe.ValidationError as e:
-        frappe.log_error(frappe.get_traceback(), "unit_scan() error")
-        frappe.local.response.http_status_code = 400
-        return {"status": "error", "message": str(e)} 
-    except Exception as e:
-        frappe.log_error(frappe.get_traceback(), "unit_scan() error")
-        frappe.local.response.http_status_code = 500
-        return {"status": "error", "message": str(e)} 
+@require_qc_roles()
+def bulk_review_and_update_qc_status(items_data):
+    """
+    Bulk version of API 3 for updating multiple production items
     
-
-def is_partial_bundle_allowed():
-    return True
+    Args:
+        items_data (list): List of dicts containing:
+            - production_item_name: Name/ID of production item
+            - defects: List of defect objects
+            - status: New status
+            - remarks: Optional remarks
+    
+    Returns:
+        dict: Success status with results for each item
+    """
+    try:
+        import json
+        if isinstance(items_data, str):
+            items_data = json.loads(items_data)
+        
+        results = []
+        success_count = 0
+        failure_count = 0
+        
+        for item in items_data:
+            result = reclassify(
+                production_item_name=item.get("production_item_name"),
+                defective_units=[{
+                    "status": item.get("status"),
+                    "defects": item.get("defects", []),
+                    "remarks": item.get("remarks")
+                }]
+            )
+            
+            results.append({
+                "production_item": item.get("production_item_name"),
+                "result": result
+            })
+            
+            if result.get("success"):
+                success_count += 1
+            else:
+                failure_count += 1
+        
+        return {
+            "success": True,
+            "message": f"Processed {len(items_data)} items: {success_count} succeeded, {failure_count} failed",
+            "results": results,
+            "summary": {
+                "total": len(items_data),
+                "success": success_count,
+                "failure": failure_count
+            },
+            "timestamp": now_datetime()
+        }
+    
+    except Exception as e:
+        frappe.log_error(message=str(e), title="Bulk Review and Update QC Status API Error")
+        return {
+            "success": False,
+            "message": f"Error in bulk update: {str(e)}"
+        }

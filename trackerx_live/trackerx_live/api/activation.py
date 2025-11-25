@@ -267,7 +267,7 @@ def create_production_item(
                 "tracking_tag": tag_id,
                 "linked_on": now_datetime(),
                 "is_active": 1,
-                "activated_source": "Activation",
+                "activated_source": "App",
             })
             tag_map.insert(ignore_permissions=True)
 
