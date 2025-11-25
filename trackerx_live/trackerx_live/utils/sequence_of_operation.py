@@ -92,16 +92,13 @@ class SequenceOfOpeationUtil:
             ckp_name_for_pi = SequenceOfOpeationUtil._ckp_name_for_pi(
                 pi["name"], pi["production_item_number"]
             )
-            route_ver = get_route_cache_version()
-            outsourced_ckp_ops = _outsourced_ops_for_ckp_cached(route_ver, ckp_name_for_pi)
 
-            # Prefer CKP Operation Map; fall back to Tracking Order map (cached)
-            opmap_rows, source = _get_best_opmap_rows_cached(
-                route_ver,
-                tracking_order=pi.tracking_order,
-                component_id=pi.component,
-                production_item=pi.name,
-                production_item_number=pi.production_item_number,
+            # Prefer CKP Operation Map; fall back to Tracking Order map (self-healing cache)
+            opmap_rows, source = _get_best_opmap_rows_with_fallback(
+                tracking_order=pi["tracking_order"],
+                component_id=pi["component"],
+                production_item=pi["name"],
+                production_item_number=pi["production_item_number"],
             )
             if not opmap_rows:
                 return ValidationResult(
@@ -110,6 +107,9 @@ class SequenceOfOpeationUtil:
                     _("Operation Map not found under Cut Kit Plan or Tracking Order for this item."),
                     context={"pi": pi},
                 )
+
+            # Load outsourced ops with fallback too
+            outsourced_ckp_ops = _outsourced_ops_for_ckp_with_fallback(ckp_name_for_pi)
 
             # Allow tail steps that appear only as next_operation
             ops = {r["operation"] for r in opmap_rows if r.get("operation")}
@@ -597,6 +597,63 @@ def _get_best_opmap_rows_cached(
 def _outsourced_ops_for_ckp_cached(route_version: int, ckp_name: Optional[str]) -> set[str]:
     """Versioned cache wrapper around _outsourced_ops_for_ckp."""
     return SequenceOfOpeationUtil._outsourced_ops_for_ckp(ckp_name)
+
+
+# --- Fallback wrappers to self-heal stale caches ---
+
+def _get_best_opmap_rows_with_fallback(
+    *,
+    tracking_order: str,
+    component_id: Optional[str],
+    production_item: Optional[str],
+    production_item_number: Optional[str],
+) -> Tuple[List[Dict[str, Any]], str]:
+    route_ver = get_route_cache_version()
+    rows, source = _get_best_opmap_rows_cached(
+        route_ver,
+        tracking_order=tracking_order,
+        component_id=component_id,
+        production_item=production_item,
+        production_item_number=production_item_number,
+    )
+    if rows:
+        return rows, source
+
+    # Uncached retry (cache may be stale)
+    rows2, source2 = SequenceOfOpeationUtil._get_best_opmap_rows(
+        tracking_order=tracking_order,
+        component_id=component_id,
+        production_item=production_item,
+        production_item_number=production_item_number,
+    )
+    if rows2:
+        # Self-heal cache for future calls
+        try:
+            bump_route_cache_version()
+            _get_best_opmap_rows_cached.cache_clear()
+        except Exception:
+            frappe.log_error(frappe.get_traceback(), "route cache bump failed (opmap fallback)")
+        return rows2, source2
+
+    return rows, source  # still empty
+
+
+def _outsourced_ops_for_ckp_with_fallback(ckp_name: Optional[str]) -> set[str]:
+    route_ver = get_route_cache_version()
+    s = _outsourced_ops_for_ckp_cached(route_ver, ckp_name)
+    if s:
+        return s
+
+    s2 = SequenceOfOpeationUtil._outsourced_ops_for_ckp(ckp_name)
+    if s2:
+        try:
+            bump_route_cache_version()
+            _outsourced_ops_for_ckp_cached.cache_clear()
+        except Exception:
+            frappe.log_error(frappe.get_traceback(), "route cache bump failed (outsourced fallback)")
+        return s2
+
+    return s
 
 
 def clear_opmap_cache_on_change(doc, method):
