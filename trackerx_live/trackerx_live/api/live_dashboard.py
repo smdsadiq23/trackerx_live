@@ -153,26 +153,28 @@ def get_start_and_end_time(period):
 
 
 def get_time_filters(period):
-    """Get time-based filters based on period"""
+    """Get time-based filters based on period using Frappe ORM-compatible syntax"""
     current_time = now_datetime()
     
     if period == 'current_hour':
-        # From current hour start to now
         start_time = current_time.replace(minute=0, second=0, microsecond=0)
         return {
-            'logged_time': ['between', [start_time, current_time]]
+            'logged_time': [
+                ['>=', start_time],
+                ['<=', current_time]
+            ]
         }
     
     elif period == 'last_one_hour':
-        # From now-1hour to now
-        end_time = current_time
         start_time = current_time - timedelta(hours=1)
         return {
-            'logged_time': ['between', [start_time, end_time]]
+            'logged_time': [
+                ['>=', start_time],
+                ['<=', current_time]
+            ]
         }
     
     elif period == 'today':
-        # Today's data
         start_time = get_datetime(today() + " 00:00:00")
         return {
             'logged_time': ['>=', start_time]
