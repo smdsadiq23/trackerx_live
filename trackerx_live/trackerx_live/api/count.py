@@ -12,6 +12,9 @@ from trackerx_live.trackerx_live.utils.cell_operator_ws_util import (
     get_cell_operator_by_ws,
 )
 from trackerx_live.trackerx_live.api.counted_info import get_counted_info
+from trackerx_live.trackerx_live.utils.production_completion_util import (
+    check_and_complete_production_item,
+)
 
 
 @frappe.whitelist()
@@ -120,6 +123,16 @@ def count_tags(tag_numbers, ws_name):
             new_scan_log.log_type = "User Scanned"
             new_scan_log.production_item_type = production_item_doc.type
             new_scan_log.insert()
+
+            # NEW: try to complete + unlink if this is the final in-house op
+            try:
+                check_and_complete_production_item(
+                    production_item_doc=production_item_doc,
+                    current_operation=current_operation,
+                )
+            except Exception:
+                # Do not block counting; surface in error log
+                frappe.log_error(frappe.get_traceback(), "count_tags(): completion/unlink check failed")
 
             # BACKGROUND: Skip-Adjusted back-fill when strict flow OFF
             if strict_off:
