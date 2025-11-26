@@ -354,41 +354,25 @@ def test_production_count():
 
 @frappe.whitelist()
 def get_defective_unit_count(**kwargs):
-    """
-    API to get defective unit count based on Item Scan Log
-    
-    Parameters:
-    - period: 'current_hour', 'last_one_hour', 'today' (default: 'today')
-    - device_id: string or list of device IDs
-    - workstation: string or list of workstations
-    - operation: string or list of operations
-    - physical_cell: string or list of physical cells
-    
-    Returns count of Item Scan Log records with status = QC Rework, QC Reject, or QC Recut
-    """
     try:
-        # Get parameters
         period = kwargs.get('period', 'today')
         device_id = kwargs.get('device_id')
         workstation = kwargs.get('workstation')
         operation = kwargs.get('operation')
         physical_cell = kwargs.get('physical_cell')
+        inputs = {k: v for k, v in locals().items() if k in ['period', 'device_id', 'workstation', 'operation', 'physical_cell']}
         
-        inputs = {
-            "period": period,
-            "device_id": device_id,
-            "workstation": workstation,
-            "operation": operation,
-            "physical_cell": physical_cell            
-        }
-        
-        # Build filters with defect statuses
         defect_statuses = ['QC Rework', 'QC Reject', 'QC Recut']
         filters = build_filters(period, device_id, workstation, operation, physical_cell, status_filter=defect_statuses)
-        
-        # Get defective unit count (count of records, not sum of quantities)
         defective_count = frappe.db.count('Item Scan Log', filters)
-        limit = math.floor(get_defective_unit_limit(inputs))
+        
+        # Safely get limit
+        try:
+            limit_val = get_defective_unit_limit(inputs)
+            limit = math.floor(limit_val) if limit_val is not None else 0
+        except Exception:
+            limit = 0
+
         return {
             "data": {
                 "defective_unit_count": defective_count,
@@ -396,7 +380,6 @@ def get_defective_unit_count(**kwargs):
                 "color": get_defective_unit_threshold(defective_count, limit)
             }
         }
-        
     except Exception as e:
         frappe.log_error(f"Error in get_defective_unit_count: {str(e)}")
         return {
