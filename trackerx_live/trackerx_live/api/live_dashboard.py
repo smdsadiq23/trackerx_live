@@ -124,67 +124,73 @@ def build_filters(period, device_id=None, workstation=None, operation=None, phys
     
     return filters
 
+
 def get_start_and_end_time(period):
     """Get time-based filters based on period"""
     current_time = now_datetime()
     
     if period == 'current_hour':
-        # From current hour start to now
+        # Current hour only
         start_time = current_time.replace(minute=0, second=0, microsecond=0)
-        return start_time, current_time
-    
-    elif period == 'last_one_hour':
-        # From now-1hour to now
-        end_time = current_time
-        start_time = current_time - timedelta(hours=1)
+        end_time = start_time + timedelta(hours=1)
+        if end_time > current_time:
+            end_time = current_time
         return start_time, end_time
     
+    elif period == 'last_one_hour':
+        # Last one hour from now
+        start_time = current_time - timedelta(hours=1)
+        return start_time, current_time
+    
     elif period == 'today':
-        # Today's data
-        start_time = get_datetime(today() + " 00:00:00")
-        end_time = get_datetime(today() + " 23:59:59")
+        # Today from midnight to end of day
+        start_time = current_time.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_time = start_time.replace(hour=23, minute=59, second=59, microsecond=999999)
         return start_time, end_time
     
     else:
         # Default to today
-        start_time = get_datetime(today() + " 00:00:00")
-        end_time = get_datetime(today() + " 23:59:59")
+        start_time = current_time.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_time = start_time.replace(hour=23, minute=59, second=59, microsecond=999999)
         return start_time, end_time
 
 
 def get_time_filters(period):
-    """Get time-based filters based on period using Frappe ORM-compatible syntax"""
+    """Get time-based filters compatible with Frappe ORM"""
     current_time = now_datetime()
     
     if period == 'current_hour':
+        # Only current hour (from hour start to hour end)
         start_time = current_time.replace(minute=0, second=0, microsecond=0)
+        end_time = start_time + timedelta(hours=1)
+        # If end_time is in future, cap it at current_time
+        if end_time > current_time:
+            end_time = current_time
         return {
-            'logged_time': [
-                ['>=', start_time],
-                ['<=', current_time]
-            ]
+            'logged_time': ['between', [start_time, end_time]]
         }
     
     elif period == 'last_one_hour':
+        # Last complete hour from now
         start_time = current_time - timedelta(hours=1)
         return {
-            'logged_time': [
-                ['>=', start_time],
-                ['<=', current_time]
-            ]
+            'logged_time': ['between', [start_time, current_time]]
         }
     
     elif period == 'today':
-        start_time = get_datetime(today() + " 00:00:00")
+        # Today from midnight to 23:59:59
+        start_time = current_time.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_time = start_time.replace(hour=23, minute=59, second=59, microsecond=999999)
         return {
-            'logged_time': ['>=', start_time]
+            'logged_time': ['between', [start_time, end_time]]
         }
     
     else:
         # Default to today
-        start_time = get_datetime(today() + " 00:00:00")
+        start_time = current_time.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_time = start_time.replace(hour=23, minute=59, second=59, microsecond=999999)
         return {
-            'logged_time': ['>=', start_time]
+            'logged_time': ['between', [start_time, end_time]]
         }
 
 
