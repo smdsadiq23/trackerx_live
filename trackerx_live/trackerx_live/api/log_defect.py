@@ -441,7 +441,7 @@ def unit_scan(production_item_id=None, scan_id=None, unit_tag=None, existing_def
         # ------------------------------------------------
 
         #TODO
-        #Check if the unit tag already used for any, if used then it must be used as DUT tag from this bundle itself, otherwise throw error
+        #Check if the unit tag already used for any, if used then it must be used as DUT tag from this bundle only, otherwise throw error
         tag = frappe.db.get_value(
             "Tracking Tag",
             {"tag_number": unit_tag},
