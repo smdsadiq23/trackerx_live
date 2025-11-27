@@ -2,33 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Optional, List, Dict, Any
+from typing import Optional, Dict, Any
 import frappe
 from frappe import _
+from frappe.utils import now_datetime
 
-
-def _norm(s: Optional[str]) -> Optional[str]:
-    return s.strip().lower() if isinstance(s, str) else None
-
-
-def _get_ckp_name_for_production_item(pi_name: str, pi_number: str) -> Optional[str]:
-    """Resolve the CKP a Production Item came from (by id, then by number)."""
-    rows = frappe.db.sql("""
-        SELECT ckpbd.parent AS ckp_name
-        FROM `tabCut Kit Plan Bundle Details` ckpbd
-        WHERE ckpbd.production_item_id = %(pi)s
-        LIMIT 1
-    """, {"pi": pi_name}, as_dict=True)
-    if rows:
-        return rows[0]["ckp_name"]
-
-    rows = frappe.db.sql("""
-        SELECT ckpbd.parent AS ckp_name
-        FROM `tabCut Kit Plan Bundle Details` ckpbd
-        WHERE ckpbd.production_item_number = %(pi_no)s
-        LIMIT 1
-    """, {"pi_no": pi_number}, as_dict=True)
-    return rows[0]["ckp_name"] if rows else None
+# Reuse the same CKP + normalization logic as SOP
+from trackerx_live.trackerx_live.utils.sequence_of_operation import (
+    SequenceOfOpeationUtil,
+    _norm,
+)
 
 
 def _get_final_inhouse_op_from_ckp(ckp_doc, component_id: str, outsourced_ops: set[str]) -> Optional[str]:
@@ -78,9 +61,7 @@ def check_and_unlink_if_final_operation(production_item_doc) -> None:
 
     Applies only when:
       - TrackerX Live Settings.auto_unlink_at_final_operation == True
-      - Tracking Tag.tag_type is one of: NFC, RFID, BARCODE (case-insensitive)
-
-    On success: no logs. On failure: error is logged and re-raised.
+      - Tracking Tag.tag_type is one of: NFC, RFID (case-insensitive)
     """
     tracking_tag_name = getattr(production_item_doc, "tracking_tag", None)
     if not tracking_tag_name:
@@ -129,8 +110,10 @@ def check_and_unlink_if_final_operation(production_item_doc) -> None:
 
 def check_and_complete_production_item(production_item_doc, current_operation: Optional[str]) -> None:
     """
-    Decide completion by CKP Operation Map, but treat the **final in-house** op
-    as the true terminal step (outsourced tail steps are excluded).
+    Decide completion by CKP Operation Map ONLY (no Tracking Order Operation Map),
+    treating the **final in-house** op as the true terminal step (outsourced CKP
+    steps are excluded).
+
       - If current_operation == final_inhouse_op:
           * mark Production Item 'Completed' (idempotent),
           * auto-unlink tag if setting enabled,
@@ -140,37 +123,39 @@ def check_and_complete_production_item(production_item_doc, current_operation: O
         if not current_operation:
             return
 
-        # Tracking Order (for closing later)
+        # Allow caller to pass name or doc
+        if isinstance(production_item_doc, str):
+            production_item_doc = frappe.get_doc("Production Item", production_item_doc)
+
+        # Already closed? Nothing to do.
+        if _norm(getattr(production_item_doc, "status", "")) in {"completed", "cancelled"}:
+            return
+
+        if not getattr(production_item_doc, "tracking_order", None):
+            return
+
         tracking_order = frappe.get_doc("Tracking Order", production_item_doc.tracking_order)
 
         settings = frappe.get_single("TrackerX Live Settings")
         auto_unlink = bool(getattr(settings, "auto_unlink_at_final_operation", False))
 
-        # 1) CKP for this PI
-        ckp_name = _get_ckp_name_for_production_item(
-            production_item_doc.name, production_item_doc.production_item_number
+        # 1) CKP for this PI (DUT-aware via SOP helper: uses parent bundle when needed)
+        ckp_name = SequenceOfOpeationUtil._ckp_name_for_pi(
+            production_item_doc.name,
+            production_item_doc.production_item_number,
         )
         if not ckp_name:
             frappe.log_error(
-                f"No CKP found for Production Item {production_item_doc.name}/{production_item_doc.production_item_number}",
-                "check_and_complete_production_item"
+                f"No CKP found (SOP-style) for Production Item "
+                f"{production_item_doc.name}/{production_item_doc.production_item_number}",
+                "check_and_complete_production_item",
             )
             return
 
         ckp_doc = frappe.get_doc("Cut Kit Plan", ckp_name)
 
-        # 2) Resolve outsourced CKP ops
-        outsourced_ops: set[str] = set()
-        try:
-            rows = frappe.get_all(
-                "Cut Kit Operations",
-                filters={"parent": ckp_name, "production_type": "Outsourced"},
-                fields=["operation"],
-            )
-            outsourced_ops = {_norm(r["operation"]) for r in rows if r.get("operation")}
-        except Exception:
-            # Silently ignore; treat as none outsourced if table not accessible
-            pass
+        # 2) Resolve outsourced CKP ops (normalized) using the same helper as SOP
+        outsourced_ops: set[str] = SequenceOfOpeationUtil._outsourced_ops_for_ckp(ckp_name)
 
         # 3) Determine final in-house operation (component docname only)
         final_inhouse_op = _get_final_inhouse_op_from_ckp(
@@ -180,8 +165,9 @@ def check_and_complete_production_item(production_item_doc, current_operation: O
         )
         if not final_inhouse_op:
             frappe.log_error(
-                f"Could not resolve final in-house operation from CKP {ckp_name} (component docname: {production_item_doc.component})",
-                "check_and_complete_production_item"
+                f"Could not resolve final in-house operation from CKP {ckp_name} "
+                f"(component docname: {production_item_doc.component})",
+                "check_and_complete_production_item",
             )
             return
 
@@ -189,9 +175,15 @@ def check_and_complete_production_item(production_item_doc, current_operation: O
         if _norm(current_operation) != _norm(final_inhouse_op):
             return
 
-        # 5) Mark Production Item Completed (idempotent) using db_set
+        # 5) Mark Production Item Completed (idempotent)
         if (production_item_doc.status or "").strip() != "Completed":
+            now_ts = now_datetime()
             production_item_doc.db_set("status", "Completed", update_modified=False)
+            # Best-effort completed_on; ignore if field does not exist
+            try:
+                production_item_doc.db_set("completed_on", now_ts, update_modified=False)
+            except Exception:
+                pass
 
         # 6) Auto-unlink if enabled
         if auto_unlink:
@@ -201,10 +193,14 @@ def check_and_complete_production_item(production_item_doc, current_operation: O
         res = frappe.db.get_all(
             "Production Item",
             filters={"tracking_order": production_item_doc.tracking_order, "status": "Completed"},
-            fields=["sum(quantity) as total"]
+            fields=["sum(quantity) as total"],
         )
         completed_qty = (res[0].get("total") or 0) if res else 0
-        if completed_qty >= (tracking_order.quantity or 0) and (tracking_order.order_status or "").strip() != "Completed":
+
+        if (
+            completed_qty >= (tracking_order.quantity or 0)
+            and (tracking_order.order_status or "").strip() != "Completed"
+        ):
             frappe.db.set_value(
                 "Tracking Order",
                 tracking_order.name,
