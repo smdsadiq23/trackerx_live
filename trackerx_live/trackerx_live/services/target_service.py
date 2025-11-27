@@ -67,7 +67,7 @@ class LiveTargetService(TargetService):
 
         doc = frappe.db.get_value(
             "Physical Cell",
-            {"cell_id": physical_cell},
+            {"cell_number": physical_cell},
             ["start_time", "end_time"],
             as_dict=True
         )
