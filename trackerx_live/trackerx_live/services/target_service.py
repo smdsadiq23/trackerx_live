@@ -85,73 +85,66 @@ class LiveTargetService(TargetService):
             end = datetime.strptime(end, "%H:%M:%S").time()
 
         return start, end
+    
+    
+    from datetime import datetime as dt, time as dtime, timedelta
 
     def _add_physical_cell_time_filter(self, inputs: dict, conditions: list, values: dict):
-        """
-        Restrict query to full hourly blocks that fall within the Physical Cell
-        working window, rounded to full hours.
-
-        Example:
-        - cell_start = 09:15 -> use 09:00 as lower bound
-        - cell_end   = 17:30 -> use 18:00 as upper bound
-
-        We then include only rows where:
-        TIME(from_time) >= cell_start_hour
-        AND TIME(to_time)   <= cell_end_hour
-        """
         physical_cell = inputs.get("physical_cell")
         if not physical_cell:
             return
 
         cell_start, cell_end = self.get_physical_cell_hours(physical_cell)
         if not (cell_start and cell_end):
-            return
-
-        # Only handle non-overnight shifts for now
-        if cell_end <= cell_start:
-            self._debug_log(
-                "LiveTargetService::_add_physical_cell_time_filter (overnight_or_invalid)",
-                {
-                    "physical_cell": physical_cell,
-                    "cell_start": str(cell_start),
-                    "cell_end": str(cell_end),
-                    "message": "End <= Start; skipping time filter",
-                },
+            frappe.log_error(
+                message=f"DEBUG::no_cell_hours for {physical_cell} -> {cell_start}, {cell_end}",
+                title="LiveTargetService::_add_physical_cell_time_filter",
             )
             return
 
-        # Floor start to previous hour: e.g. 09:15 -> 09:00
+        # Non-overnight only
+        if cell_end <= cell_start:
+            frappe.log_error(
+                message=f"DEBUG::end<=start for {physical_cell} -> {cell_start}, {cell_end}",
+                title="LiveTargetService::_add_physical_cell_time_filter",
+            )
+            return
+
+        # Floor start to previous hour: 09:15 -> 09:00
         start_hour = dtime(cell_start.hour, 0, 0)
 
         # Ceil end to next hour if it has minutes/seconds: 17:30 -> 18:00
         if cell_end.minute or cell_end.second:
-            dummy_dt = datetime.combine(datetime.today().date(), cell_end) + timedelta(hours=1)
+            dummy_dt = dt.combine(dt.today().date(), cell_end) + timedelta(hours=1)
             end_hour = dtime(dummy_dt.hour, 0, 0)
         else:
-            # Exactly on the hour, keep as-is: 17:00 -> 17:00
             end_hour = dtime(cell_end.hour, 0, 0)
 
         start_str = start_hour.strftime("%H:%M:%S")
         end_str = end_hour.strftime("%H:%M:%S")
 
-        # Only include hourly rows fully inside [start_hour, end_hour]
         conditions.append("TIME(`from_time`) >= %(cell_start_hour)s")
         conditions.append("TIME(`to_time`)   <= %(cell_end_hour)s")
 
         values["cell_start_hour"] = start_str
         values["cell_end_hour"] = end_str
 
-        # Debug log for the computed window
-        self._debug_log(
-            "LiveTargetService::_add_physical_cell_time_filter",
-            {
-                "physical_cell": physical_cell,
-                "raw_cell_start": str(cell_start),
-                "raw_cell_end": str(cell_end),
-                "cell_start_hour_floor": start_str,
-                "cell_end_hour_ceil": end_str,
-            },
+        frappe.log_error(
+            message=frappe.as_json(
+                {
+                    "physical_cell": physical_cell,
+                    "cell_start": str(cell_start),
+                    "cell_end": str(cell_end),
+                    "cell_start_hour_floor": start_str,
+                    "cell_end_hour_ceil": end_str,
+                    "conditions_after": conditions,
+                    "values_after": values,
+                },
+                indent=2,
+            ),
+            title="LiveTargetService::_add_physical_cell_time_filter",
         )
+
 
     # -------------------------------------------------------------------------
     # Public API

@@ -237,8 +237,6 @@ def get_ie_target(inputs):
     target_service = LiveTargetService()
     return math.ceil(target_service.get_total_target(inputs=inputs, from_date=start_time, to_date=end_time))
 
-
-
 def get_full_ie_target(inputs):
     """
     Placeholder function to calculate Full IE Target
@@ -362,7 +360,7 @@ def get_defective_unit_count(**kwargs):
         physical_cell = kwargs.get('physical_cell')
         inputs = {k: v for k, v in locals().items() if k in ['period', 'device_id', 'workstation', 'operation', 'physical_cell']}
         
-        defect_statuses = ['QC Rework', 'QC Reject', 'QC Recut']
+        defect_statuses = ['QC Rework', 'QC Reject', 'QC Recut', 'SP Rework', 'SP Reject', 'SP Recut']
         filters = build_filters(period, device_id, workstation, operation, physical_cell, status_filter=defect_statuses)
         defective_count = frappe.db.count('Item Scan Log', filters)
         
