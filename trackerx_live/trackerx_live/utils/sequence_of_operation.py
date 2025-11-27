@@ -39,6 +39,9 @@ _ACTIVATION_ALIASES = {
     "nfc cut bundle activation",
 }
 
+# Statuses that represent a rework pass and must NOT block re-entry/duplicates
+_REWORK_STATUSES_NORM = {"qc rework", "sp rework"}
+
 
 def _norm(s: Optional[str]) -> Optional[str]:
     return s.strip().lower() if isinstance(s, str) else None
@@ -55,6 +58,22 @@ def _component_name_from_id(comp_id: Optional[str]) -> Optional[str]:
     return frappe.db.get_value("Tracking Component", comp_id, "component_name")
 
 
+def _parent_pi_of(pi_name: Optional[str]) -> Optional[str]:
+    """
+    If this PI came from a partial/DUT split, its bundle_configuration will
+    carry parent_production_item. Return that parent's PI name, else None.
+    """
+    if not pi_name:
+        return None
+    try:
+        bc_name = frappe.db.get_value("Production Item", pi_name, "bundle_configuration")
+        if not bc_name:
+            return None
+        return frappe.db.get_value("Tracking Order Bundle Configuration", bc_name, "parent_production_item")
+    except Exception:
+        return None
+
+
 class SequenceOfOpeationUtil:
     """
     SOP validator with CKP-first routing and activation enforcement.
@@ -63,9 +82,12 @@ class SequenceOfOpeationUtil:
       • Forward-only. Back-scans are blocked based on the MAX route index previously reached
         by ANY non-cancelled log (Draft or Completed) mapped to the route.
       • Outsourced CKP steps are ignored for progression/barrier.
+      • For DUT child items, parent + child logs are considered together.
 
     Strict ON:
       • Enforces exact previous step (skipping outsourced CKP steps) and activation-first.
+      • For DUT child items, previous/activation checks consider parent + child logs.
+      • Re-entry at the same operation is allowed when last completed status is a Rework.
     """
 
     @staticmethod
@@ -88,14 +110,18 @@ class SequenceOfOpeationUtil:
             if not pi:
                 return ValidationResult(False, "UNEXPECTED", _("Production Item not found: {0}").format(production_item))
 
+            # Resolve parent PI if this is a DUT child (so we can inherit Activation/progress)
+            parent_pi = _parent_pi_of(pi["name"])
+            pi_names_for_history = [pi["name"]] + ([parent_pi] if parent_pi else [])
+
             # Resolve CKP and outsourced ops list (normalized)
             ckp_name_for_pi = SequenceOfOpeationUtil._ckp_name_for_pi(
                 pi["name"], pi["production_item_number"]
             )
 
-            # Prefer CKP Operation Map; fall back to Tracking Order map (self-healing cache)
+            # Prefer CKP Operation Map; no Tracking Order fallback (by design)
             opmap_rows, source = _get_best_opmap_rows_with_fallback(
-                tracking_order=pi["tracking_order"],
+                tracking_order=pi["tracking_order"],  # kept in signature; unused
                 component_id=pi["component"],
                 production_item=pi["name"],
                 production_item_number=pi["production_item_number"],
@@ -104,7 +130,7 @@ class SequenceOfOpeationUtil:
                 return ValidationResult(
                     False,
                     "NOT_IN_ROUTE",
-                    _("Operation Map not found under Cut Kit Plan or Tracking Order for this item."),
+                    _("Operation Map not found under Cut Kit Plan for this item."),
                     context={"pi": pi},
                 )
 
@@ -125,9 +151,10 @@ class SequenceOfOpeationUtil:
                     context={"ops": list(allowed_ops), "map_source": source},
                 )
 
-            # Duplicate prevention at same op+workstation (block only if a Completed log exists)
+            # Duplicate prevention at same op+workstation:
+            # Block only if a Completed log exists at this op+WS with a NON-rework status for THIS child PI.
             if not int(settings.get("skip_duplicate_check", 0)):
-                if SequenceOfOpeationUtil._already_scanned_same_op_ws(pi["name"], operation, workstation):
+                if SequenceOfOpeationUtil._has_completed_non_rework_scan_at(pi["name"], operation, workstation):
                     return ValidationResult(
                         False,
                         "ALREADY_SCANNED",
@@ -137,8 +164,9 @@ class SequenceOfOpeationUtil:
 
             # -----------------------------
             # ACTIVATION-FIRST guard (applies to both strict ON and OFF)
+            # For DUT children: treat Activation as satisfied if parent OR child has it
             # -----------------------------
-            if not SequenceOfOpeationUtil._has_activation_completed(pi["name"]):
+            if not _has_activation_completed_multi(pi_names_for_history):
                 if not _is_activation_like(operation):
                     msg = _("Please scan Activation before '{0}'.").format(operation)
                     return ValidationResult(
@@ -147,13 +175,14 @@ class SequenceOfOpeationUtil:
                         msg,
                         expected_prev="Activation",
                         last_op=None,
-                        context={"map_source": source},
+                        context={"map_source": source, "parent_pi": parent_pi},
                     )
                 # If this scan is the Activation itself, allow it through
                 return ValidationResult(True, "OK", None, context={"route_count": len(opmap_rows), "map_source": source})
 
             # -----------------------------
             # Forward-only rule when strict flow is OFF
+            # Use combined (parent + child) logs to compute the barrier index
             # -----------------------------
             if not int(settings.get("strict_operation_flow", 0)):
                 # Build a stable "route order index" from sequence_no, and canonicalization helpers
@@ -166,12 +195,11 @@ class SequenceOfOpeationUtil:
                         return activation_canon
                     return norm_to_canon.get(_norm(name))
 
-                # indices
                 target_idx = order_index_map.get(canon_op(operation))
 
-                # Compute the MAX index reached by ANY non-cancelled log on this route (ignoring outsourced CKP ops)
-                barrier_idx, barrier_details = SequenceOfOpeationUtil._max_route_index_reached(
-                    pi_name=pi["name"],
+                # Compute barrier from combined logs (parent + child), ignoring outsourced CKP ops
+                barrier_idx, barrier_details = _max_route_index_reached_multi(
+                    pi_names=pi_names_for_history,
                     order_index_map=order_index_map,
                     norm_to_canon=norm_to_canon,
                     activation_canon=activation_canon,
@@ -193,21 +221,29 @@ class SequenceOfOpeationUtil:
                             "barrier_details": barrier_details,
                             "ignored_outsourced": list(outsourced_ckp_ops),
                             "map_source": source,
+                            "parent_pi": parent_pi,
                         },
                     )
 
                 # Forward or same → allow
-                return ValidationResult(True, "OK", None, context={"route_count": len(opmap_rows), "map_source": source})
+                return ValidationResult(True, "OK", None, context={"route_count": len(opmap_rows), "map_source": source, "parent_pi": parent_pi})
 
             # -----------------------------
             # Strict sequence enforcement (strict flow ON)
+            # Use combined (parent + child) logs for last_op/status
             # -----------------------------
             expected_prev = SequenceOfOpeationUtil._prev_op_from_map(opmap_rows, operation)
-            last_op = SequenceOfOpeationUtil._last_completed_op(pi["name"])
-            last_status = SequenceOfOpeationUtil._last_completed_status(pi["name"])
+            last_op = _last_completed_op_multi(pi_names_for_history)
+            last_status = _last_completed_status_multi(pi_names_for_history)
+            last_status_norm = _norm(last_status)
+
+            # Re-entry allowance: if the most recent completed op equals the current op
+            # AND that last status is a rework-type, permit this scan (one-step re-entry)
+            if _norm(last_op) == _norm(operation) and last_status_norm in _REWORK_STATUSES_NORM:
+                return ValidationResult(True, "OK", None, context={"route_count": len(opmap_rows), "map_source": source, "parent_pi": parent_pi})
 
             # Activation satisfied if last op is activation-like OR any activation-status log exists
-            last_was_activation = _is_activation_like(last_op) or (_norm(last_status) == "activated")
+            last_was_activation = _is_activation_like(last_op) or (last_status_norm == "activated")
 
             # Skip outsourced CKP steps when deriving effective expected previous
             ep = expected_prev
@@ -223,7 +259,7 @@ class SequenceOfOpeationUtil:
                     )
                     return ValidationResult(
                         False, "STRICT_PREV_REQUIRED", msg, expected_prev, last_op,
-                        {"recent_logs": SequenceOfOpeationUtil._recent_logs(pi["name"], 5), "map_source": source}
+                        {"recent_logs": SequenceOfOpeationUtil._recent_logs(pi["name"], 5), "map_source": source, "parent_pi": parent_pi}
                     )
 
             # Case B: first mapped op (or all previous outsourced so ep became None) → require Activation first
@@ -232,7 +268,7 @@ class SequenceOfOpeationUtil:
                     msg = _("Strict Operation Flow: please scan Activation before '{0}'.").format(operation)
                     return ValidationResult(
                         False, "STRICT_PREV_REQUIRED", msg, "Activation", last_op,
-                        {"recent_logs": SequenceOfOpeationUtil._recent_logs(pi["name"], 5), "map_source": source}
+                        {"recent_logs": SequenceOfOpeationUtil._recent_logs(pi["name"], 5), "map_source": source, "parent_pi": parent_pi}
                     )
 
             # Case C: normal previous op
@@ -243,10 +279,10 @@ class SequenceOfOpeationUtil:
                     )
                     return ValidationResult(
                         False, "STRICT_PREV_REQUIRED", msg, expected_prev, last_op,
-                        {"recent_logs": SequenceOfOpeationUtil._recent_logs(pi["name"], 5), "map_source": source}
+                        {"recent_logs": SequenceOfOpeationUtil._recent_logs(pi["name"], 5), "map_source": source, "parent_pi": parent_pi}
                     )
 
-            return ValidationResult(True, "OK", None, context={"route_count": len(opmap_rows), "map_source": source})
+            return ValidationResult(True, "OK", None, context={"route_count": len(opmap_rows), "map_source": source, "parent_pi": parent_pi})
 
         except frappe.ValidationError as ve:
             return ValidationResult(False, "UNEXPECTED", str(ve))
@@ -338,7 +374,7 @@ class SequenceOfOpeationUtil:
     @staticmethod
     def _get_best_opmap_rows(
         *,
-        tracking_order: str,
+        tracking_order: str,                 # kept for signature compatibility (unused)
         component_id: Optional[str],
         production_item: Optional[str],
         production_item_number: Optional[str],
@@ -357,7 +393,7 @@ class SequenceOfOpeationUtil:
                 order_by="sequence_no asc",
             )
 
-        # 1) CKP via bundle details
+        # CKP via bundle details (DUT-aware _ckp_name_for_pi)
         ckp_name = SequenceOfOpeationUtil._ckp_name_for_pi(production_item, production_item_number)
         if ckp_name:
             rows = fetch(ckp_name, comp_id) if comp_id else []
@@ -368,19 +404,12 @@ class SequenceOfOpeationUtil:
             if rows:
                 return rows, "CKP"
 
-        # 2) Tracking Order
-        rows = fetch(tracking_order, comp_id) if comp_id else []
-        if not rows and comp_name:
-            rows = fetch(tracking_order, comp_name)
-        if not rows:
-            rows = fetch(tracking_order, None)
-        if rows:
-            return rows, "TO"
-
+        # No Tracking Order fallback by design
         return [], "NONE"
 
     @staticmethod
     def _ckp_name_for_pi(pi_name: Optional[str], pi_number: Optional[str]) -> Optional[str]:
+        # 1) Direct: this PI by id
         if pi_name:
             rows = frappe.db.sql("""
                 SELECT ckpbd.parent AS ckp_name
@@ -391,6 +420,7 @@ class SequenceOfOpeationUtil:
             if rows:
                 return rows[0]["ckp_name"]
 
+        # 2) Direct: this PI by number
         if pi_number:
             rows = frappe.db.sql("""
                 SELECT ckpbd.parent AS ckp_name
@@ -400,6 +430,35 @@ class SequenceOfOpeationUtil:
             """, {"pi_no": pi_number}, as_dict=True)
             if rows:
                 return rows[0]["ckp_name"]
+
+        # 3) DUT fallback: resolve via parent_production_item of this PI's bundle_configuration
+        try:
+            if pi_name:
+                bc_name = frappe.db.get_value("Production Item", pi_name, "bundle_configuration")
+                if bc_name:
+                    parent_pi = frappe.db.get_value("Tracking Order Bundle Configuration", bc_name, "parent_production_item")
+                    if parent_pi:
+                        rows = frappe.db.sql("""
+                            SELECT ckpbd.parent AS ckp_name
+                            FROM `tabCut Kit Plan Bundle Details` ckpbd
+                            WHERE ckpbd.production_item_id = %(ppi)s
+                            LIMIT 1
+                        """, {"ppi": parent_pi}, as_dict=True)
+                        if rows:
+                            return rows[0]["ckp_name"]
+                        # Try by parent's production_item_number
+                        ppi_no = frappe.db.get_value("Production Item", parent_pi, "production_item_number")
+                        if ppi_no:
+                            rows = frappe.db.sql("""
+                                SELECT ckpbd.parent AS ckp_name
+                                FROM `tabCut Kit Plan Bundle Details` ckpbd
+                                WHERE ckpbd.production_item_number = %(ppi_no)s
+                                LIMIT 1
+                            """, {"ppi_no": ppi_no}, as_dict=True)
+                            if rows:
+                                return rows[0]["ckp_name"]
+        except Exception:
+            pass
 
         return None
 
@@ -556,17 +615,124 @@ class SequenceOfOpeationUtil:
         )
 
     @staticmethod
-    def _already_scanned_same_op_ws(production_item: str, operation: str, workstation: str) -> bool:
-        # Duplicate only if there's already a Completed log at the same op+WS
-        return bool(frappe.db.exists(
+    def _has_completed_non_rework_scan_at(production_item: str, operation: str, workstation: str) -> bool:
+        """
+        True iff a Completed log already exists for THIS PI at (operation, workstation)
+        with a status that is NOT a rework-type. Rework statuses do not block duplicates.
+        """
+        rows = frappe.get_all(
             "Item Scan Log",
-            {
+            filters={
                 "production_item": production_item,
                 "operation": operation,
                 "workstation": workstation,
                 "log_status": "Completed",
             },
-        ))
+            fields=["name", "status"],
+            limit=5,
+        )
+        for r in rows:
+            if _norm(r.get("status")) not in _REWORK_STATUSES_NORM:
+                return True
+        return False
+
+
+# -----------------------------
+# Combined (parent + child) helpers for DUT children
+# -----------------------------
+
+def _has_activation_completed_multi(pi_names: List[str]) -> bool:
+    if not pi_names:
+        return False
+
+    # Quick status check (any Activation status among the set)
+    if frappe.db.exists(
+        "Item Scan Log",
+        {"production_item": ["in", pi_names], "log_status": "Completed", "status": "Activated"},
+    ):
+        return True
+
+    # Operation-name check across both
+    rows = frappe.get_all(
+        "Item Scan Log",
+        filters={"production_item": ["in", pi_names], "log_status": "Completed"},
+        fields=["operation"],
+        limit=200,
+        order_by="logged_time desc, scan_time desc, modified desc, creation desc",
+    )
+    for r in rows:
+        if _is_activation_like(r.get("operation")):
+            return True
+    return False
+
+
+def _last_completed_op_multi(pi_names: List[str]) -> Optional[str]:
+    if not pi_names:
+        return None
+    return frappe.db.get_value(
+        "Item Scan Log",
+        {"production_item": ["in", pi_names], "log_status": "Completed"},
+        "operation",
+        order_by="logged_time desc, scan_time desc, modified desc, creation desc",
+    )
+
+
+def _last_completed_status_multi(pi_names: List[str]) -> Optional[str]:
+    if not pi_names:
+        return None
+    return frappe.db.get_value(
+        "Item Scan Log",
+        {"production_item": ["in", pi_names], "log_status": "Completed"},
+        "status",
+        order_by="logged_time desc, scan_time desc, modified desc, creation desc",
+    )
+
+
+def _max_route_index_reached_multi(
+    *,
+    pi_names: List[str],
+    order_index_map: Dict[str, int],
+    norm_to_canon: Dict[str, str],
+    activation_canon: Optional[str],
+    outsourced_norms: set[str],
+) -> Tuple[Optional[int], Dict[str, Any]]:
+    """
+    Compute MAX route index reached considering ALL non-cancelled logs
+    of the provided PIs (typically [child, parent]). Ignore outsourced CKP steps.
+    """
+    if not pi_names:
+        return None, {"last_op": None, "logs_considered": 0}
+
+    logs = frappe.get_all(
+        "Item Scan Log",
+        filters={"production_item": ["in", pi_names], "log_status": ["!=", "Cancelled"]},
+        fields=["production_item", "operation", "status", "log_status", "logged_time", "scan_time", "creation", "modified"],
+        limit=1000,
+        order_by="logged_time asc, scan_time asc, creation asc",
+    )
+
+    def canon_op(name: Optional[str]) -> Optional[str]:
+        if not name:
+            return None
+        if _is_activation_like(name) and activation_canon:
+            return activation_canon
+        return norm_to_canon.get(_norm(name))
+
+    max_idx = None
+    max_op = None
+    for r in logs:
+        cop = canon_op(r.get("operation"))
+        if not cop:
+            continue
+        if _norm(cop) in outsourced_norms:
+            continue
+        idx = order_index_map.get(cop)
+        if idx is None:
+            continue
+        if (max_idx is None) or (idx > max_idx):
+            max_idx, max_op = idx, cop
+
+    return max_idx, {"last_op": max_op, "logs_considered": len(logs)}
 
 
 # -----------------------------
