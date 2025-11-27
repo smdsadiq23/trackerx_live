@@ -126,12 +126,18 @@ def create_skip_adjusted_logs(
     current_physical_cell: Optional[str] = None,
     ts=None,  # use scan_time/logged_time of the real scan (datetime)
     user: Optional[str] = None,
+    exclude_current: bool = True,  # <--- NEW: hard guard (defaults to True)
     **kw,
 ) -> List[str]:
     """
     Creates Completed 'Skip Adjusted' logs for any intermediate operations that were skipped
     when strict flow is OFF, using the same timestamps as the real scan.
     Returns list of newly created Item Scan Log names.
+
+    Defensive rules:
+      - NEVER emit a skip-adjusted log for the *current operation/workstation* that triggered the scan.
+      - NEVER emit a skip-adjusted log for Activation-like ops.
+      - Idempotent: if a Completed log already exists for a target op, it won't be created again.
 
     NOTE: This function is tolerant to accidental enqueues like:
         frappe.enqueue(fn, kwargs={...})
@@ -146,6 +152,8 @@ def create_skip_adjusted_logs(
         current_physical_cell  = payload.get("current_physical_cell")
         ts                     = payload.get("ts")
         user                   = payload.get("user")
+        # make sure exclude_current also gets propagated if caller sent it
+        exclude_current        = payload.get("exclude_current", True)
 
     # Sanity checks after unwrapping
     if not production_item_name or not current_operation:
@@ -172,12 +180,15 @@ def create_skip_adjusted_logs(
     if not skipped_ops:
         return []
 
+    # Extra defensive filter: make absolutely sure "current_operation" is NOT in the list
+    if exclude_current:
+        skipped_ops = [op for op in skipped_ops if _norm(op) != _norm(current_operation)]
+
     # For idempotency, skip any op that already has a Completed log for this PI
     created_ids: List[str] = []
     for op in skipped_ops:
         # --- Defensive guard #2: NEVER create Skip-Adjusted for Activation
         if _is_activation_like(op):
-            # Keep as error-level to surface unexpected route/data issues if it ever happens
             try:
                 frappe.log_error(
                     message=f"Skip-Adjusted: Activation-like op '{op}' filtered at insert time",
@@ -187,6 +198,18 @@ def create_skip_adjusted_logs(
                 pass
             continue
 
+        # --- Defensive guard #3: DO NOT create for the *current* op regardless of list contents
+        if exclude_current and _norm(op) == _norm(current_operation):
+            try:
+                frappe.log_error(
+                    message=f"Skip-Adjusted: attempted to create for current op '{op}' – suppressed",
+                    title="TrackerX Live: Skip-Adjusted (Current-op suppressed)",
+                )
+            except Exception:
+                pass
+            continue
+
+        # If a Completed log already exists for this op, skip
         if frappe.db.exists(
             "Item Scan Log",
             {
