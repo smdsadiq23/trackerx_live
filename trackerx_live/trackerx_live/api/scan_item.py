@@ -155,7 +155,7 @@ def scan_item(tags, workstation, scan_source="QC", remarks=None):
                 else None
             )
             is_defective_last = (
-                last_scan_log_doc.status in ("QC Rework", "QC Reject", "QC Recut") if last_scan_log_doc else False
+                last_scan_log_doc.status in ("QC Rework", "QC Rejected", "QC Recut") if last_scan_log_doc else False
             )
             is_rework_last = last_scan_log_doc.status in ("QC Rework",) if last_scan_log_doc else False
 
