@@ -173,7 +173,7 @@ def scan_item(tags, workstation, scan_source="QC", remarks=None):
                 workstation=workstation, operation=operation, api_source=scan_source
             )
 
-            # ---------- Cancel existing logs for same op/ws (de-dup) ----------
+            # ---------- Cancel existing logs for same op/ws (de-dup and avoid cancelling defective units). ----------
             existing_logs = frappe.get_all(
                 "Item Scan Log",
                 filters={
@@ -181,6 +181,7 @@ def scan_item(tags, workstation, scan_source="QC", remarks=None):
                     "operation": operation,
                     "workstation": workstation,
                     "log_status": ["!=", "Cancelled"],
+                    "status": ["not in", ["QC Rework", "SP Rework"]],
                 },
                 fields=["name"],
             )

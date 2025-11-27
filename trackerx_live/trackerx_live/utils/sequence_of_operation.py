@@ -42,6 +42,9 @@ _ACTIVATION_ALIASES = {
 # Statuses that represent a rework pass and must NOT block re-entry/duplicates
 _REWORK_STATUSES_NORM = {"qc rework", "sp rework"}
 
+# Status that clears a defect at the operation
+_PASS_STATUSES_NORM = {"pass"}
+
 
 def _norm(s: Optional[str]) -> Optional[str]:
     return s.strip().lower() if isinstance(s, str) else None
@@ -60,8 +63,8 @@ def _component_name_from_id(comp_id: Optional[str]) -> Optional[str]:
 
 def _parent_pi_of(pi_name: Optional[str]) -> Optional[str]:
     """
-    If this PI came from a partial/DUT split, its bundle_configuration will
-    carry parent_production_item. Return that parent's PI name, else None.
+    If this PI came from a DUT split (child unit) OR from a Partial Bundle reduce,
+    return the original parent's Production Item name. Else None.
     """
     if not pi_name:
         return None
@@ -69,9 +72,77 @@ def _parent_pi_of(pi_name: Optional[str]) -> Optional[str]:
         bc_name = frappe.db.get_value("Production Item", pi_name, "bundle_configuration")
         if not bc_name:
             return None
-        return frappe.db.get_value("Tracking Order Bundle Configuration", bc_name, "parent_production_item")
+
+        # Path 1: DUT child – explicit pointer
+        parent_pi = frappe.db.get_value(
+            "Tracking Order Bundle Configuration", bc_name, "parent_production_item"
+        )
+        if parent_pi:
+            return parent_pi
+
+        # Path 2: Partial Bundle – follow parent bundle configuration
+        parent_bc = frappe.db.get_value(
+            "Tracking Order Bundle Configuration", bc_name, "parent_bundle_configuration"
+        )
+        if parent_bc:
+            # Find the original parent PI that owned the parent BC.
+            # Prefer the most-recent one (there should normally be exactly one).
+            parent_pi = frappe.db.get_value(
+                "Production Item",
+                {"bundle_configuration": parent_bc},
+                "name",
+                order_by="creation desc",
+            )
+            if parent_pi:
+                return parent_pi
+
     except Exception:
         return None
+    return None
+
+
+def _last_completed_log_for_op(pi_name: str, op_name: str) -> Optional[Dict[str, Any]]:
+    """
+    Get the most recent Completed log for this PI at the given operation.
+    Returns dict with fields: name, status, dut, operation, workstation.
+    """
+    rows = frappe.get_all(
+        "Item Scan Log",
+        filters={
+            "production_item": pi_name,
+            "operation": op_name,
+            "log_status": "Completed",
+        },
+        fields=["name", "status", "dut", "operation", "workstation", "logged_time", "scan_time", "modified", "creation"],
+        limit=1,
+        order_by="logged_time desc, scan_time desc, modified desc, creation desc",
+    )
+    return rows[0] if rows else None
+
+
+def _outstanding_dut_off_defect_op(pi_name: str) -> Optional[str]:
+    """
+    If the latest Completed log that declared a defect was recorded with DUT='OFF'
+    and hasn't been cleared by a Pass at that SAME operation, return that operation.
+    Otherwise return None.
+
+    Logic: We examine the most recent Completed log for this PI (any operation).
+    If it has dut='OFF' and status not in PASS, treat that operation as blocked
+    for forward progression until a Pass is logged there.
+    """
+    row = frappe.get_all(
+        "Item Scan Log",
+        filters={"production_item": pi_name, "log_status": "Completed"},
+        fields=["operation", "status", "dut"],
+        limit=1,
+        order_by="logged_time desc, scan_time desc, modified desc, creation desc",
+    )
+    if not row:
+        return None
+    r = row[0]
+    if (_norm(r.get("dut")) == "off") and (_norm(r.get("status")) not in _PASS_STATUSES_NORM):
+        return r.get("operation")
+    return None
 
 
 class SequenceOfOpeationUtil:
@@ -83,11 +154,14 @@ class SequenceOfOpeationUtil:
         by ANY non-cancelled log (Draft or Completed) mapped to the route.
       • Outsourced CKP steps are ignored for progression/barrier.
       • For DUT child items, parent + child logs are considered together.
+      • **DUT OFF**: If there is an outstanding DUT=OFF defect at operation X (no Pass),
+        re-entry at X is allowed; progression beyond X is blocked.
 
     Strict ON:
       • Enforces exact previous step (skipping outsourced CKP steps) and activation-first.
       • For DUT child items, previous/activation checks consider parent + child logs.
       • Re-entry at the same operation is allowed when last completed status is a Rework.
+      • **DUT OFF**: Re-entry at X is allowed regardless of status; progression beyond X blocked until Pass at X.
     """
 
     @staticmethod
@@ -151,16 +225,23 @@ class SequenceOfOpeationUtil:
                     context={"ops": list(allowed_ops), "map_source": source},
                 )
 
+            # -----------------------------
+            # DUT=OFF outstanding defect gating (applies to strict OFF and ON)
+            # -----------------------------
+            outstanding_off_op = _outstanding_dut_off_defect_op(pi["name"])
+
             # Duplicate prevention at same op+workstation:
-            # Block only if a Completed log exists at this op+WS with a NON-rework status for THIS child PI.
+            # Block only if a Completed log exists at this op+WS with a NON-rework status for THIS child PI,
+            # UNLESS we have an outstanding DUT=OFF defect at this same operation (re-entry must be allowed).
             if not int(settings.get("skip_duplicate_check", 0)):
-                if SequenceOfOpeationUtil._has_completed_non_rework_scan_at(pi["name"], operation, workstation):
-                    return ValidationResult(
-                        False,
-                        "ALREADY_SCANNED",
-                        _("This item already has a completed scan recorded for operation {0} at workstation {1}.")
-                        .format(operation, workstation),
-                    )
+                if not (outstanding_off_op and _norm(outstanding_off_op) == _norm(operation)):
+                    if SequenceOfOpeationUtil._has_completed_non_rework_scan_at(pi["name"], operation, workstation):
+                        return ValidationResult(
+                            False,
+                            "ALREADY_SCANNED",
+                            _("This item already has a completed scan recorded for operation {0} at workstation {1}.")
+                            .format(operation, workstation),
+                        )
 
             # -----------------------------
             # ACTIVATION-FIRST guard (applies to both strict ON and OFF)
@@ -180,23 +261,49 @@ class SequenceOfOpeationUtil:
                 # If this scan is the Activation itself, allow it through
                 return ValidationResult(True, "OK", None, context={"route_count": len(opmap_rows), "map_source": source})
 
+            # Build map helpers once (used in both branches and DUT OFF gating)
+            order_index_map, norm_to_canon, activation_canon = SequenceOfOpeationUtil._build_order_index_map(opmap_rows)
+
+            def canon_op(name: Optional[str]) -> Optional[str]:
+                if not name:
+                    return None
+                if _is_activation_like(name) and activation_canon:
+                    return activation_canon
+                return norm_to_canon.get(_norm(name))
+
+            target_idx = order_index_map.get(canon_op(operation))
+
+            # If a DUT=OFF outstanding defect exists, enforce:
+            #  - allow re-entry at SAME operation
+            #  - block scans to operations AFTER that operation until Pass recorded at that operation
+            if outstanding_off_op:
+                defect_idx = order_index_map.get(canon_op(outstanding_off_op))
+                if defect_idx is not None and target_idx is not None:
+                    if _norm(operation) == _norm(outstanding_off_op):
+                        # Re-entry at defective op is always allowed (to log fix/Pass)
+                        return ValidationResult(
+                            True, "OK", None,
+                            context={"route_count": len(opmap_rows), "map_source": source, "parent_pi": parent_pi,
+                                     "dut_off_block": {"defect_op": outstanding_off_op, "mode": "reentry"}}
+                        )
+                    if target_idx > defect_idx:
+                        # Trying to move forward while defect unresolved at outstanding_off_op
+                        return ValidationResult(
+                            False,
+                            "STRICT_PREV_REQUIRED",
+                            _("Bundle has an unresolved defect at '{0}'. Please scan Pass there before proceeding.")
+                            .format(outstanding_off_op),
+                            expected_prev=outstanding_off_op,
+                            last_op=outstanding_off_op,
+                            context={"map_source": source, "parent_pi": parent_pi,
+                                     "dut_off_block": {"defect_op": outstanding_off_op, "mode": "forward_block"}}
+                        )
+
             # -----------------------------
             # Forward-only rule when strict flow is OFF
             # Use combined (parent + child) logs to compute the barrier index
             # -----------------------------
             if not int(settings.get("strict_operation_flow", 0)):
-                # Build a stable "route order index" from sequence_no, and canonicalization helpers
-                order_index_map, norm_to_canon, activation_canon = SequenceOfOpeationUtil._build_order_index_map(opmap_rows)
-
-                def canon_op(name: Optional[str]) -> Optional[str]:
-                    if not name:
-                        return None
-                    if _is_activation_like(name) and activation_canon:
-                        return activation_canon
-                    return norm_to_canon.get(_norm(name))
-
-                target_idx = order_index_map.get(canon_op(operation))
-
                 # Compute barrier from combined logs (parent + child), ignoring outsourced CKP ops
                 barrier_idx, barrier_details = _max_route_index_reached_multi(
                     pi_names=pi_names_for_history,

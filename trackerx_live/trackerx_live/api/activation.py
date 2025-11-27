@@ -5,6 +5,8 @@ import frappe
 from frappe import _
 from frappe.exceptions import ValidationError
 from frappe.utils import now_datetime
+from frappe.model.naming import make_autoname  # <-- added
+
 from trackerx_live.trackerx_live.utils.cell_operator_ws_util import (
     get_cell_operator_by_ws,
     validate_workstation_for_supported_operation,
@@ -16,31 +18,20 @@ from trackerx_live.trackerx_live.utils.cell_operator_ws_util import (
 
 def _next_production_item_number(tracking_order: str) -> str:
     """
-    Get the next sequential PI number for a given tracking_order using 4-digit padding.
-    Safer than MAX() string compare.
+    Get the next sequential PI number for a given tracking_order using an autoname series.
+    Pattern: <TRACKING_ORDER>-.####
+    This is race-safe vs. concurrent workers.
     """
-    row = frappe.db.sql(
-        """
-        SELECT production_item_number
-        FROM `tabProduction Item`
-        WHERE tracking_order = %s
-          AND production_item_number LIKE %s
-        ORDER BY production_item_number DESC
-        LIMIT 1
-        """,
-        (tracking_order, f"{tracking_order}-%"),
-        as_dict=True,
-    )
-    if not row:
-        return f"{tracking_order}-0001"
+    return make_autoname(f"{tracking_order}-.####")
 
-    last = row[0]["production_item_number"]
-    try:
-        last_counter = int(last.split("-")[-1])
-    except Exception:
-        # fallback if something weird snuck in
-        return f"{tracking_order}-0001"
-    return f"{tracking_order}-{last_counter + 1:04d}"
+
+def _reserve_pi_numbers(tracking_order: str, count: int) -> list[str]:
+    """
+    Reserve 'count' production item numbers up-front (race-safe) so that
+    multiple items created in a single request cannot collide with each other.
+    """
+    count = int(count or 0)
+    return [make_autoname(f"{tracking_order}-.####") for _ in range(count)]
 
 
 def _resolve_next_operation(tracking_order_doc, current_operation: str, component_id: str | None) -> str:
@@ -229,12 +220,16 @@ def create_production_item(
             tag_ids.append(tag_id)
 
         # ---------------------------
+        # Reserve numbers up-front (duplication-safe)
+        reserved_numbers = _reserve_pi_numbers(tracking_order, len(tag_ids))
+
+        # ---------------------------
         # Create Production Items (one per tag)
         created_items = []
         created_scan_logs = []
 
-        for tag_id in tag_ids:
-            production_item_number = _next_production_item_number(tracking_order)
+        for idx, tag_id in enumerate(tag_ids):
+            production_item_number = reserved_numbers[idx]
 
             pi = frappe.get_doc({
                 "doctype": "Production Item",
