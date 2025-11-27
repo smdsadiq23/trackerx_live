@@ -53,21 +53,75 @@ class LiveTargetService(TargetService):
         frappe.log_error(message=msg, title=title)
 
     @staticmethod
+    def _normalize_to_time(value):
+        """
+        Normalize various DB types to a time-of-day (datetime.time).
+
+        Handles:
+        - datetime.time  -> returned as-is
+        - datetime       -> .time()
+        - str            -> parsed as HH:MM or HH:MM:SS
+        - timedelta      -> converted from midnight (Duration field)
+        - None           -> None
+        """
+        from datetime import time as _time, datetime as _dt, timedelta as _td
+
+        if value is None:
+            return None
+
+        # Already a time
+        if isinstance(value, _time):
+            return value
+
+        # Datetime -> take .time()
+        if isinstance(value, _dt):
+            return value.time()
+
+        # Duration / timedelta -> offset from midnight
+        if isinstance(value, _td):
+            total_seconds = int(value.total_seconds())
+            hours = (total_seconds // 3600) % 24
+            minutes = (total_seconds % 3600) // 60
+            seconds = total_seconds % 60
+            return _time(hour=hours, minute=minutes, second=seconds)
+
+        # String -> parse best effort
+        if isinstance(value, str):
+            for fmt in ("%H:%M:%S", "%H:%M"):
+                try:
+                    return _dt.strptime(value, fmt).time()
+                except ValueError:
+                    continue
+            # Last-resort: log and return None
+            LiveTargetService._debug_log(
+                "LiveTargetService::_normalize_to_time (parse_error)",
+                {"value": value},
+            )
+            return None
+
+        # Unknown type -> log and return None
+        LiveTargetService._debug_log(
+            "LiveTargetService::_normalize_to_time (unknown_type)",
+            {"value": str(value), "type": str(type(value))},
+        )
+        return None
+
+    @staticmethod
     def get_physical_cell_hours(physical_cell: str):
         """
         Return (start_time, end_time) for the given Physical Cell.
 
         Assumes "Physical Cell" Doctype has fields:
-        - cell_name
-        - start_time (Time)
-        - end_time   (Time)
+        - cell_number  (used as key)
+        - start_time   (Time / Duration)
+        - end_time     (Time / Duration)
         """
         if not physical_cell:
             return None, None
 
         doc = frappe.db.get_value(
             "Physical Cell",
-            {"cell_number": physical_cell},
+            {"cell_number": physical_cell},   # <-- IMPORTANT: correct field
             ["start_time", "end_time"],
             as_dict=True
         )
@@ -79,21 +133,22 @@ class LiveTargetService(TargetService):
             )
             return None, None
 
-        start = doc.start_time
-        end = doc.end_time
+        raw_start = doc.start_time
+        raw_end = doc.end_time
 
-        # In case Frappe returns strings for some reason
-        if isinstance(start, str):
-            start = datetime.strptime(start, "%H:%M:%S").time()
-        if isinstance(end, str):
-            end = datetime.strptime(end, "%H:%M:%S").time()
+        start = LiveTargetService._normalize_to_time(raw_start)
+        end = LiveTargetService._normalize_to_time(raw_end)
 
         LiveTargetService._debug_log(
             "LiveTargetService::get_physical_cell_hours",
             {
                 "physical_cell": physical_cell,
-                "start": str(start),
-                "end": str(end),
+                "raw_start": str(raw_start),
+                "raw_end": str(raw_end),
+                "start_normalized": str(start),
+                "end_normalized": str(end),
+                "start_type": str(type(raw_start)),
+                "end_type": str(type(raw_end)),
             },
         )
         return start, end
@@ -122,7 +177,6 @@ class LiveTargetService(TargetService):
 
         physical_cell = inputs.get("physical_cell")
         if not physical_cell:
-            # Nothing to do
             self._debug_log(
                 "LiveTargetService::_add_physical_cell_time_filter (no_physical_cell)",
                 {"inputs": inputs},
@@ -175,7 +229,6 @@ class LiveTargetService(TargetService):
         values["cell_start_hour"] = start_str
         values["cell_end_hour"] = end_str
 
-        # Debug log for the computed window and final conditions
         self._debug_log(
             "LiveTargetService::_add_physical_cell_time_filter (after)",
             {
@@ -210,7 +263,6 @@ class LiveTargetService(TargetService):
                 conditions.append(f"`{key}` = %({key})s")
                 values[key] = inputs[key]
 
-        # Apply Physical Cell operating hours (rounded to full hours)
         self._add_physical_cell_time_filter(inputs, conditions, values)
 
         where_clause = " AND ".join(conditions)
@@ -223,7 +275,6 @@ class LiveTargetService(TargetService):
         result = frappe.db.sql(query, values, as_dict=True)
         total = (result[0].get("total_target") or 0.0) if result else 0.0
 
-        # Debug log for the query and result
         self._debug_log(
             "LiveTargetService::get_total_target",
             {
@@ -243,23 +294,15 @@ class LiveTargetService(TargetService):
         """
         Returns hour-wise target for the given filters and date range.
         Assumes each row in `tabHourly Target` represents a 1-hour block.
-
-        Behavior:
-        - We filter rows by from_date/to_date and optional filters.
-        - If Physical Cell is provided, we only include full hourly blocks
-          within the rounded cell window (as described in _add_physical_cell_time_filter).
-        - No prorata calculation: each row's 'target' goes entirely to its hour.
         """
         conditions = ["`from_time` < %(to_date)s", "`to_time` > %(from_date)s"]
         values = {"from_date": from_date, "to_date": to_date}
 
-        # Optional filters
         for key in ["physical_cell", "operation", "workstation"]:
             if inputs.get(key):
                 conditions.append(f"`{key}` = %({key})s")
                 values[key] = inputs[key]
 
-        # Apply Physical Cell operating hours (rounded to full hours)
         self._add_physical_cell_time_filter(inputs, conditions, values)
 
         where_clause = " AND ".join(conditions)
@@ -271,7 +314,6 @@ class LiveTargetService(TargetService):
 
         rows = frappe.db.sql(query, values, as_dict=True)
 
-        # Prepare hourly buckets between from_date and to_date
         hourly_targets = {}
         current_time = from_date.replace(minute=0, second=0, microsecond=0)
         end_time = to_date.replace(minute=0, second=0, microsecond=0)
@@ -280,15 +322,12 @@ class LiveTargetService(TargetService):
             hourly_targets[current_time] = 0.0
             current_time += timedelta(hours=1)
 
-        # Map each row to its hour bucket (full target per hour)
         for row in rows:
-            # Assuming each row is a single hour like 09:00–10:00
             bucket_start = row["from_time"].replace(minute=0, second=0, microsecond=0)
             if bucket_start not in hourly_targets:
                 hourly_targets[bucket_start] = 0.0
             hourly_targets[bucket_start] += row["target"] or 0.0
 
-        # Debug log: show rows and a preview of hourly_targets (limited)
         hourly_preview = []
         for idx, (k, v) in enumerate(sorted(hourly_targets.items(), key=lambda x: x[0])):
             if idx >= 24:
@@ -304,7 +343,7 @@ class LiveTargetService(TargetService):
                 "where_clause": where_clause,
                 "values": values,
                 "row_count": len(rows),
-                "rows_sample": rows[:10],  # first 10 rows for debugging
+                "rows_sample": rows[:10],
                 "hourly_targets_preview": hourly_preview,
             },
         )
@@ -312,21 +351,14 @@ class LiveTargetService(TargetService):
         return hourly_targets
 
     def get_defective_unit_limit(self, inputs: dict, from_date: datetime, to_date: datetime) -> float:
-        """
-        Returns the sum of 'defective_unit_limit' from Hourly Target
-        based on filters and date range using SQL.
-        Uses the same Physical Cell full-hour logic as get_total_target.
-        """
         conditions = ["`from_time` < %(to_date)s", "`to_time` > %(from_date)s"]
         values = {"from_date": from_date, "to_date": to_date}
 
-        # Optional filters
         for key in ["physical_cell", "operation", "workstation"]:
             if inputs.get(key):
                 conditions.append(f"`{key}` = %({key})s")
                 values[key] = inputs[key]
 
-        # Apply Physical Cell operating hours (rounded to full hours)
         self._add_physical_cell_time_filter(inputs, conditions, values)
 
         where_clause = " AND ".join(conditions)
@@ -355,21 +387,14 @@ class LiveTargetService(TargetService):
         return limit_value
 
     def get_defects_limit(self, inputs: dict, from_date: datetime, to_date: datetime) -> float:
-        """
-        Returns the sum of 'defects_limit' from Hourly Target
-        based on filters and date range using SQL.
-        Uses the same Physical Cell full-hour logic as get_total_target.
-        """
         conditions = ["`from_time` < %(to_date)s", "`to_time` > %(from_date)s"]
         values = {"from_date": from_date, "to_date": to_date}
 
-        # Optional filters
         for key in ["physical_cell", "operation", "workstation"]:
             if inputs.get(key):
                 conditions.append(f"`{key}` = %({key})s")
                 values[key] = inputs[key]
 
-        # Apply Physical Cell operating hours (rounded to full hours)
         self._add_physical_cell_time_filter(inputs, conditions, values)
 
         where_clause = " AND ".join(conditions)
@@ -414,7 +439,6 @@ class ConfigTargetService(TargetService):
         self._initialized = True
 
     def get_total_target(self, inputs: dict, from_date: datetime, to_date: datetime) -> float:
-        # Simulated config-based total target
         total = math.ceil(random.uniform(1000.0, 5000.0))
         frappe.log_error(
             message=f"ConfigTargetService::get_total_target -> {total}",
@@ -423,7 +447,6 @@ class ConfigTargetService(TargetService):
         return total
 
     def get_hourly_target(self, inputs: dict, from_date: datetime, to_date: datetime) -> dict:
-        # Simulated config-based hourly targets
         hourly_targets = {}
         current_time = from_date.replace(minute=0, second=0, microsecond=0)
         end_time = to_date.replace(minute=0, second=0, microsecond=0)
@@ -432,7 +455,6 @@ class ConfigTargetService(TargetService):
             hourly_targets[current_time] = random.uniform(50.0, 250.0)
             current_time += timedelta(hours=1)
 
-        # Simple debug log for config-based hourly target
         try:
             preview = [
                 {"hour": k.isoformat(), "target": v}
@@ -448,7 +470,6 @@ class ConfigTargetService(TargetService):
         return hourly_targets
 
     def get_defective_unit_limit(self, inputs: dict, from_date: datetime, to_date: datetime) -> float:
-        # Simulated limit from config
         limit_val = math.ceil(random.uniform(10.0, 50.0))
         frappe.log_error(
             message=f"ConfigTargetService::get_defective_unit_limit -> {limit_val}",
@@ -457,7 +478,6 @@ class ConfigTargetService(TargetService):
         return limit_val
 
     def get_defects_limit(self, inputs: dict, from_date: datetime, to_date: datetime) -> float:
-        # Simulated limit from config
         limit_val = math.ceil(random.uniform(20.0, 100.0))
         frappe.log_error(
             message=f"ConfigTargetService::get_defects_limit -> {limit_val}",
