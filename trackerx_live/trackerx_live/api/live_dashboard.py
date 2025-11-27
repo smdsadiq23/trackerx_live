@@ -360,7 +360,7 @@ def get_defective_unit_count(**kwargs):
         physical_cell = kwargs.get('physical_cell')
         inputs = {k: v for k, v in locals().items() if k in ['period', 'device_id', 'workstation', 'operation', 'physical_cell']}
         
-        defect_statuses = ['QC Rework', 'QC Reject', 'QC Recut', 'SP Rework', 'SP Reject', 'SP Recut']
+        defect_statuses = ['QC Rework', 'QC Rejected', 'QC Recut', 'SP Rework', 'SP Rejected', 'SP Recut']
         filters = build_filters(period, device_id, workstation, operation, physical_cell, status_filter=defect_statuses)
         defective_count = frappe.db.count('Item Scan Log', filters)
         
