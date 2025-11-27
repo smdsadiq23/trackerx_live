@@ -44,6 +44,15 @@ class LiveTargetService(TargetService):
     # -------------------------------------------------------------------------
 
     @staticmethod
+    def _debug_log(title: str, data):
+        """Helper to log debug info safely."""
+        try:
+            msg = frappe.as_json(data, indent=2, sort_keys=True)
+        except Exception:
+            msg = str(data)
+        frappe.log_error(message=msg, title=title)
+
+    @staticmethod
     def get_physical_cell_hours(physical_cell: str):
         """
         Return (start_time, end_time) for the given Physical Cell.
@@ -100,6 +109,15 @@ class LiveTargetService(TargetService):
 
         # Only handle non-overnight shifts for now
         if cell_end <= cell_start:
+            self._debug_log(
+                "LiveTargetService::_add_physical_cell_time_filter (overnight_or_invalid)",
+                {
+                    "physical_cell": physical_cell,
+                    "cell_start": str(cell_start),
+                    "cell_end": str(cell_end),
+                    "message": "End <= Start; skipping time filter",
+                },
+            )
             return
 
         # Floor start to previous hour: e.g. 09:15 -> 09:00
@@ -122,6 +140,18 @@ class LiveTargetService(TargetService):
 
         values["cell_start_hour"] = start_str
         values["cell_end_hour"] = end_str
+
+        # Debug log for the computed window
+        self._debug_log(
+            "LiveTargetService::_add_physical_cell_time_filter",
+            {
+                "physical_cell": physical_cell,
+                "raw_cell_start": str(cell_start),
+                "raw_cell_end": str(cell_end),
+                "cell_start_hour_floor": start_str,
+                "cell_end_hour_ceil": end_str,
+            },
+        )
 
     # -------------------------------------------------------------------------
     # Public API
@@ -155,7 +185,24 @@ class LiveTargetService(TargetService):
         """
 
         result = frappe.db.sql(query, values, as_dict=True)
-        return (result[0].get("total_target") or 0.0) if result else 0.0
+
+        total = (result[0].get("total_target") or 0.0) if result else 0.0
+
+        # Debug log for the query and result
+        self._debug_log(
+            "LiveTargetService::get_total_target",
+            {
+                "inputs": inputs,
+                "from_date": from_date.isoformat() if from_date else None,
+                "to_date": to_date.isoformat() if to_date else None,
+                "where_clause": where_clause,
+                "values": values,
+                "raw_result": result,
+                "total_target": total,
+            },
+        )
+
+        return total
 
     def get_hourly_target(self, inputs: dict, from_date: datetime, to_date: datetime) -> dict:
         """
@@ -206,6 +253,28 @@ class LiveTargetService(TargetService):
                 hourly_targets[bucket_start] = 0.0
             hourly_targets[bucket_start] += row["target"] or 0.0
 
+        # Debug log: show rows and a preview of hourly_targets
+        # (to avoid huge logs, only show first 24 entries)
+        hourly_preview = []
+        for idx, (k, v) in enumerate(sorted(hourly_targets.items(), key=lambda x: x[0])):
+            if idx >= 24:
+                break
+            hourly_preview.append({"hour": k.isoformat(), "target": v})
+
+        self._debug_log(
+            "LiveTargetService::get_hourly_target",
+            {
+                "inputs": inputs,
+                "from_date": from_date.isoformat() if from_date else None,
+                "to_date": to_date.isoformat() if to_date else None,
+                "where_clause": where_clause,
+                "values": values,
+                "row_count": len(rows),
+                "rows_sample": rows[:10],  # first 10 rows for debugging
+                "hourly_targets_preview": hourly_preview,
+            },
+        )
+
         return hourly_targets
 
     def get_defective_unit_limit(self, inputs: dict, from_date: datetime, to_date: datetime) -> float:
@@ -234,7 +303,22 @@ class LiveTargetService(TargetService):
         """
 
         result = frappe.db.sql(query, values, as_dict=True)
-        return (result[0].get("limit_value") or 0.0) if result else 0.0
+        limit_value = (result[0].get("limit_value") or 0.0) if result else 0.0
+
+        self._debug_log(
+            "LiveTargetService::get_defective_unit_limit",
+            {
+                "inputs": inputs,
+                "from_date": from_date.isoformat() if from_date else None,
+                "to_date": to_date.isoformat() if to_date else None,
+                "where_clause": where_clause,
+                "values": values,
+                "raw_result": result,
+                "limit_value": limit_value,
+            },
+        )
+
+        return limit_value
 
     def get_defects_limit(self, inputs: dict, from_date: datetime, to_date: datetime) -> float:
         """
@@ -262,7 +346,22 @@ class LiveTargetService(TargetService):
         """
 
         result = frappe.db.sql(query, values, as_dict=True)
-        return (result[0].get("limit_value") or 0.0) if result else 0.0
+        limit_value = (result[0].get("limit_value") or 0.0) if result else 0.0
+
+        self._debug_log(
+            "LiveTargetService::get_defects_limit",
+            {
+                "inputs": inputs,
+                "from_date": from_date.isoformat() if from_date else None,
+                "to_date": to_date.isoformat() if to_date else None,
+                "where_clause": where_clause,
+                "values": values,
+                "raw_result": result,
+                "limit_value": limit_value,
+            },
+        )
+
+        return limit_value
 
 
 class ConfigTargetService(TargetService):
@@ -282,7 +381,12 @@ class ConfigTargetService(TargetService):
 
     def get_total_target(self, inputs: dict, from_date: datetime, to_date: datetime) -> float:
         # Simulated config-based total target
-        return math.ceil(random.uniform(1000.0, 5000.0))
+        total = math.ceil(random.uniform(1000.0, 5000.0))
+        frappe.log_error(
+            message=f"ConfigTargetService::get_total_target -> {total}",
+            title="ConfigTargetService Debug",
+        )
+        return total
 
     def get_hourly_target(self, inputs: dict, from_date: datetime, to_date: datetime) -> dict:
         # Simulated config-based hourly targets
@@ -294,12 +398,35 @@ class ConfigTargetService(TargetService):
             hourly_targets[current_time] = random.uniform(50.0, 250.0)
             current_time += timedelta(hours=1)
 
+        # Simple debug log for config-based hourly target
+        try:
+            preview = [
+                {"hour": k.isoformat(), "target": v}
+                for k, v in list(sorted(hourly_targets.items(), key=lambda x: x[0]))[:10]
+            ]
+            frappe.log_error(
+                message=frappe.as_json(preview, indent=2),
+                title="ConfigTargetService::get_hourly_target",
+            )
+        except Exception:
+            pass
+
         return hourly_targets
 
     def get_defective_unit_limit(self, inputs: dict, from_date: datetime, to_date: datetime) -> float:
         # Simulated limit from config
-        return math.ceil(random.uniform(10.0, 50.0))
+        limit_val = math.ceil(random.uniform(10.0, 50.0))
+        frappe.log_error(
+            message=f"ConfigTargetService::get_defective_unit_limit -> {limit_val}",
+            title="ConfigTargetService Debug",
+        )
+        return limit_val
 
     def get_defects_limit(self, inputs: dict, from_date: datetime, to_date: datetime) -> float:
         # Simulated limit from config
-        return math.ceil(random.uniform(20.0, 100.0))
+        limit_val = math.ceil(random.uniform(20.0, 100.0))
+        frappe.log_error(
+            message=f"ConfigTargetService::get_defects_limit -> {limit_val}",
+            title="ConfigTargetService Debug",
+        )
+        return limit_val
