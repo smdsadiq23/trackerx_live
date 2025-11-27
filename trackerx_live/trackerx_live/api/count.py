@@ -58,15 +58,31 @@ def count_tags(tag_numbers, ws_name):
                 continue
             tag_id = tag[0]["name"]
 
-            tag_map = frappe.db.get_value(
+            # --- FIX: Prefer the ACTIVE tag map for this tag ---
+            tag_map_list = frappe.get_all(
                 "Production Item Tag Map",
-                {"tracking_tag": tag_id},
-                ["name", "is_active", "production_item"],
-                as_dict=True,
+                filters={"tracking_tag": tag_id, "is_active": 1},
+                fields=["name", "is_active", "production_item"],
+                order_by="creation desc",
+                limit_page_length=1,
             )
-            if not tag_map:
-                errors.append({"tag": tag_number, "reason": "TAG_NOT_LINKED", "message": "Tag not linked"})
-                continue
+
+            if not tag_map_list:
+                # Fallback: take the latest map even if inactive
+                fallback_list = frappe.get_all(
+                    "Production Item Tag Map",
+                    filters={"tracking_tag": tag_id},
+                    fields=["name", "is_active", "production_item"],
+                    order_by="creation desc",
+                    limit_page_length=1,
+                )
+                if not fallback_list:
+                    errors.append({"tag": tag_number, "reason": "TAG_NOT_LINKED", "message": "Tag not linked"})
+                    continue
+                tag_map = fallback_list[0]
+            else:
+                tag_map = tag_map_list[0]
+
             if not tag_map.is_active:
                 errors.append({"tag": tag_number, "reason": "TAG_INACTIVE", "message": "Tag is deactivated"})
                 continue
