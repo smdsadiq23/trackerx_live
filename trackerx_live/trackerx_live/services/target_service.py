@@ -46,7 +46,7 @@ class LiveTargetService(TargetService):
         """
         Returns the sum of 'target' from Hourly Target based on filters and date range using SQL.
         """
-        conditions = ["`from_time` <= %(to_date)s", "`to_time` >= %(from_date)s"]
+        conditions = ["`from_time` < %(to_date)s", "`to_time` > %(from_date)s"]
         values = {"from_date": from_date, "to_date": to_date}
 
         # Optional filters
@@ -74,7 +74,7 @@ class LiveTargetService(TargetService):
         Returns hour-wise target for the given filters and date range.
         Distributes each record's target evenly across the hours it covers.
         """
-        conditions = ["`from_time` <= %(to_date)s", "`to_time` >= %(from_date)s"]
+        conditions = ["`from_time` < %(to_date)s", "`to_time` > %(from_date)s"]
         values = {"from_date": from_date, "to_date": to_date}
 
         # Add optional filters
@@ -130,7 +130,7 @@ class LiveTargetService(TargetService):
         """
         Returns the sum of 'target' from Hourly Target based on filters and date range using SQL.
         """
-        conditions = ["`from_time` <= %(to_date)s", "`to_time` >= %(from_date)s"]
+        conditions = ["`from_time` < %(to_date)s", "`to_time` > %(from_date)s"]
         values = {"from_date": from_date, "to_date": to_date}
 
         # Optional filters
@@ -151,7 +151,7 @@ class LiveTargetService(TargetService):
         """
         Returns the sum of 'target' from Hourly Target based on filters and date range using SQL.
         """
-        conditions = ["`from_time` <= %(to_date)s", "`to_time` >= %(from_date)s"]
+        conditions = ["`from_time` < %(to_date)s", "`to_time` > %(from_date)s"]
         values = {"from_date": from_date, "to_date": to_date}
 
         # Optional filters
