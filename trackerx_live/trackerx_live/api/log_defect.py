@@ -190,6 +190,12 @@ def log_defective_units(scan_id=None, defective_units=None, device_id=None):
                         frappe.ValidationError
                     )
 
+                # Get parent tag_type as fallback (RFID/NFC/etc.)
+                parent_tag_type = (
+                    frappe.db.get_value("Tracking Tag", parent_prod.get("tracking_tag"), "tag_type")
+                    or ""
+                ).strip()
+
                 tag_name = frappe.db.get_value("Tracking Tag", {"tag_number": tag_value}, "name")
 
                 if not tag_name:
@@ -197,12 +203,12 @@ def log_defective_units(scan_id=None, defective_units=None, device_id=None):
                         tag_doc = frappe.get_doc({
                             "doctype": "Tracking Tag",
                             "tag_number": tag_value,
-                            "tag_type": unit.get("tag_type") or "Unknown",
+                            "tag_type": (unit.get("tag_type") or parent_tag_type or "Unknown"),
                             "status": "Active",
                             "activation_time": now_datetime(),
                             "last_used_on": now_datetime(),
                             "remarks": f"Auto-created from defective unit tagging for {parent_number}",
-                            "activation_source": "App"
+                            "activation_source": "App",
                         })
                         tag_doc.insert(ignore_permissions=True)
                         tag_name = tag_doc.name
