@@ -43,13 +43,10 @@ class LiveTargetService(TargetService):
         self._initialized = True
 
 
+    from datetime import time
+
     @staticmethod
     def get_physical_cell_hours(physical_cell: str):
-        """
-        Fetch start_time and end_time (as time objects) for a given physical_cell.
-        Returns (start_time, end_time) as datetime.time objects.
-        If not found, returns (None, None).
-        """
         if not physical_cell:
             return None, None
 
@@ -63,13 +60,23 @@ class LiveTargetService(TargetService):
         if not doc:
             return None, None
 
-        return doc.start_time, doc.end_time
+        # Ensure they are time objects (Frappe usually returns this)
+        start = doc.start_time
+        end = doc.end_time
+
+        if isinstance(start, str):
+            from datetime import datetime as dt
+            start = dt.strptime(start, "%H:%M:%S").time()
+        if isinstance(end, str):
+            from datetime import datetime as dt
+            end = dt.strptime(end, "%H:%M:%S").time()
+
+        return start, end
 
     def _add_physical_cell_time_filter(self, inputs: dict, conditions: list, values: dict):
         """
         Adds time-of-day overlap conditions based on Physical Cell operating hours.
-        Only applies if physical_cell is provided and cell has valid start/end times.
-        Assumes no overnight shifts (cell_end > cell_start).
+        Converts time objects to 'HH:MM:SS' strings for SQL compatibility.
         """
         if not inputs.get("physical_cell"):
             return
@@ -78,12 +85,16 @@ class LiveTargetService(TargetService):
         if not (cell_start and cell_end):
             return
 
-        # Only handle non-overnight shifts for now
+        # Only handle non-overnight shifts
         if cell_end > cell_start:
-            conditions.append("TIME(`from_time`) < %(cell_end)s")
-            conditions.append("TIME(`to_time`) > %(cell_start)s")
-            values["cell_start"] = cell_start
-            values["cell_end"] = cell_end        
+            # Convert time objects to 'HH:MM:SS' strings
+            start_str = cell_start.strftime("%H:%M:%S")
+            end_str = cell_end.strftime("%H:%M:%S")
+            
+            conditions.append("TIME(`from_time`) < %(cell_end_str)s")
+            conditions.append("TIME(`to_time`) > %(cell_start_str)s")
+            values["cell_start_str"] = start_str
+            values["cell_end_str"] = end_str     
 
 
     def get_total_target(self, inputs: dict, from_date: datetime, to_date: datetime) -> float:
