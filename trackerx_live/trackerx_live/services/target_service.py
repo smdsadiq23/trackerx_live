@@ -73,6 +73,10 @@ class LiveTargetService(TargetService):
         )
 
         if not doc:
+            LiveTargetService._debug_log(
+                "LiveTargetService::get_physical_cell_hours (no_doc)",
+                {"physical_cell": physical_cell},
+            )
             return None, None
 
         start = doc.start_time
@@ -84,67 +88,106 @@ class LiveTargetService(TargetService):
         if isinstance(end, str):
             end = datetime.strptime(end, "%H:%M:%S").time()
 
+        LiveTargetService._debug_log(
+            "LiveTargetService::get_physical_cell_hours",
+            {
+                "physical_cell": physical_cell,
+                "start": str(start),
+                "end": str(end),
+            },
+        )
         return start, end
-    
-    
-    from datetime import datetime as dt, time as dtime, timedelta
 
     def _add_physical_cell_time_filter(self, inputs: dict, conditions: list, values: dict):
+        """
+        Restrict query to full hourly blocks that fall within the Physical Cell
+        working window, rounded to full hours.
+
+        Example:
+        - cell_start = 09:15 -> use 09:00 as lower bound
+        - cell_end   = 17:30 -> use 18:00 as upper bound
+
+        We then include only rows where:
+        TIME(from_time) >= cell_start_hour
+        AND TIME(to_time)   <= cell_end_hour
+        """
+        self._debug_log(
+            "LiveTargetService::_add_physical_cell_time_filter (before)",
+            {
+                "inputs": inputs,
+                "conditions_before": list(conditions),
+                "values_before": dict(values),
+            },
+        )
+
         physical_cell = inputs.get("physical_cell")
         if not physical_cell:
+            # Nothing to do
+            self._debug_log(
+                "LiveTargetService::_add_physical_cell_time_filter (no_physical_cell)",
+                {"inputs": inputs},
+            )
             return
 
         cell_start, cell_end = self.get_physical_cell_hours(physical_cell)
         if not (cell_start and cell_end):
-            frappe.log_error(
-                message=f"DEBUG::no_cell_hours for {physical_cell} -> {cell_start}, {cell_end}",
-                title="LiveTargetService::_add_physical_cell_time_filter",
+            self._debug_log(
+                "LiveTargetService::_add_physical_cell_time_filter (no_cell_hours)",
+                {
+                    "physical_cell": physical_cell,
+                    "cell_start": str(cell_start),
+                    "cell_end": str(cell_end),
+                },
             )
             return
 
-        # Non-overnight only
+        # Only handle non-overnight shifts for now
         if cell_end <= cell_start:
-            frappe.log_error(
-                message=f"DEBUG::end<=start for {physical_cell} -> {cell_start}, {cell_end}",
-                title="LiveTargetService::_add_physical_cell_time_filter",
+            self._debug_log(
+                "LiveTargetService::_add_physical_cell_time_filter (overnight_or_invalid)",
+                {
+                    "physical_cell": physical_cell,
+                    "cell_start": str(cell_start),
+                    "cell_end": str(cell_end),
+                    "message": "End <= Start; skipping time filter",
+                },
             )
             return
 
-        # Floor start to previous hour: 09:15 -> 09:00
+        # Floor start to previous hour: e.g. 09:15 -> 09:00
         start_hour = dtime(cell_start.hour, 0, 0)
 
         # Ceil end to next hour if it has minutes/seconds: 17:30 -> 18:00
         if cell_end.minute or cell_end.second:
-            dummy_dt = dt.combine(dt.today().date(), cell_end) + timedelta(hours=1)
+            dummy_dt = datetime.combine(datetime.today().date(), cell_end) + timedelta(hours=1)
             end_hour = dtime(dummy_dt.hour, 0, 0)
         else:
+            # Exactly on the hour, keep as-is: 17:00 -> 17:00
             end_hour = dtime(cell_end.hour, 0, 0)
 
         start_str = start_hour.strftime("%H:%M:%S")
         end_str = end_hour.strftime("%H:%M:%S")
 
+        # Only include hourly rows fully inside [start_hour, end_hour]
         conditions.append("TIME(`from_time`) >= %(cell_start_hour)s")
         conditions.append("TIME(`to_time`)   <= %(cell_end_hour)s")
 
         values["cell_start_hour"] = start_str
         values["cell_end_hour"] = end_str
 
-        frappe.log_error(
-            message=frappe.as_json(
-                {
-                    "physical_cell": physical_cell,
-                    "cell_start": str(cell_start),
-                    "cell_end": str(cell_end),
-                    "cell_start_hour_floor": start_str,
-                    "cell_end_hour_ceil": end_str,
-                    "conditions_after": conditions,
-                    "values_after": values,
-                },
-                indent=2,
-            ),
-            title="LiveTargetService::_add_physical_cell_time_filter",
+        # Debug log for the computed window and final conditions
+        self._debug_log(
+            "LiveTargetService::_add_physical_cell_time_filter (after)",
+            {
+                "physical_cell": physical_cell,
+                "raw_cell_start": str(cell_start),
+                "raw_cell_end": str(cell_end),
+                "cell_start_hour_floor": start_str,
+                "cell_end_hour_ceil": end_str,
+                "conditions_after": list(conditions),
+                "values_after": dict(values),
+            },
         )
-
 
     # -------------------------------------------------------------------------
     # Public API
@@ -178,7 +221,6 @@ class LiveTargetService(TargetService):
         """
 
         result = frappe.db.sql(query, values, as_dict=True)
-
         total = (result[0].get("total_target") or 0.0) if result else 0.0
 
         # Debug log for the query and result
@@ -230,7 +272,7 @@ class LiveTargetService(TargetService):
         rows = frappe.db.sql(query, values, as_dict=True)
 
         # Prepare hourly buckets between from_date and to_date
-        hourly_targets: dict[datetime, float] = {}
+        hourly_targets = {}
         current_time = from_date.replace(minute=0, second=0, microsecond=0)
         end_time = to_date.replace(minute=0, second=0, microsecond=0)
 
@@ -246,8 +288,7 @@ class LiveTargetService(TargetService):
                 hourly_targets[bucket_start] = 0.0
             hourly_targets[bucket_start] += row["target"] or 0.0
 
-        # Debug log: show rows and a preview of hourly_targets
-        # (to avoid huge logs, only show first 24 entries)
+        # Debug log: show rows and a preview of hourly_targets (limited)
         hourly_preview = []
         for idx, (k, v) in enumerate(sorted(hourly_targets.items(), key=lambda x: x[0])):
             if idx >= 24:
