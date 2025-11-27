@@ -834,86 +834,33 @@ def get_running_style(workstation, operation, physical_cell):
     
 
 def get_operator_count(workstation=None, operation=None, physical_cell=None):
-    """
-    Get today's average operator count up to current hour for a given physical cell.
-    If no attendance is found, fallback to Physical Cell operator_count.
-    Returns:
-        {
-            "count": <float or int>,
-            "type": "plan" or ""
-        }
-    """
-
     if not physical_cell:
         frappe.throw("Physical Cell is required")
 
-    # Get today's date (without time)
     today = nowdate()
+    current_hour = now_datetime().hour  # ✅ Timezone-aware
 
-    # --- Step 1: Get attendance records for today from Operator Attendance ---
-    attendance_query = """
+    results = frappe.db.sql("""
         SELECT value, hour
         FROM `tabOperator Attendance`
-        WHERE physical_cell = %s
-          AND DATE(hour) = %s
+        WHERE physical_cell = %s AND DATE(hour) = %s
         ORDER BY hour ASC
-    """
-    results = frappe.db.sql(attendance_query, (physical_cell, today), as_dict=True)
+    """, (physical_cell, today), as_dict=True)
 
-    # If no attendance records exist, fallback to plan
     if not results:
-        fallback_query = """
-            SELECT operator_count
-            FROM `tabPhysical Cell`
-            WHERE name = %s
-        """
-        fallback = frappe.db.sql(fallback_query, (physical_cell,), as_dict=True)
+        fallback = frappe.db.sql("SELECT operator_count FROM `tabPhysical Cell` WHERE name = %s", (physical_cell,), as_dict=True)
         fallback_count = fallback[0].operator_count if fallback else 0
+        return {"count": fallback_count, "type": "plan"}
 
-        return {
-            "count": fallback_count,
-            "type": "plan"
-        }
+    filtered_results = [r for r in results if r.hour.hour <= current_hour]
 
-    # --- Step 2: Calculate average up to current hour ---
-
-    # Get current hour (0-23)
-    current_hour = datetime.datetime.now().hour
-
-    # Filter records only up to current hour
-    filtered_results = [
-        r for r in results
-        if r.hour.hour <= current_hour  # assuming `hour` is a datetime field
-    ]
-
-    # If no records up to current hour, use fallback
     if not filtered_results:
-        fallback_query = """
-            SELECT operator_count
-            FROM `tabPhysical Cell`
-            WHERE name = %s
-        """
-        fallback = frappe.db.sql(fallback_query, (physical_cell,), as_dict=True)
+        fallback = frappe.db.sql("SELECT operator_count FROM `tabPhysical Cell` WHERE name = %s", (physical_cell,), as_dict=True)
         fallback_count = fallback[0].operator_count if fallback else 0
+        return {"count": fallback_count, "type": "plan"}
 
-        return {
-            "count": fallback_count,
-            "type": "plan"
-        }
-
-    # Calculate average
-    total_value = sum(r.value for r in filtered_results)
-    num_hours = len(filtered_results)
-
-    avg_count = total_value / num_hours if num_hours > 0 else 0
-
-    # Round to nearest integer or keep as float depending on UI needs
-    avg_count = round(avg_count)
-
-    return {
-        "count": avg_count,
-        "type": ""
-    }
+    avg_count = round(sum(r.value for r in filtered_results) / len(filtered_results))
+    return {"count": avg_count, "type": ""}
 
 
 
