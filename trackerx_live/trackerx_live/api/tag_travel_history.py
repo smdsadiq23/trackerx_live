@@ -17,12 +17,12 @@ def format_datetime(dt):
 
 def _get_parent_pi_chain_via_sop_helpers(start_pi_name: str):
     """
-    Build a parent chain using the same logic as SOP:
+    Build a parent chain using SOP helpers:
     repeatedly call _parent_pi_of() until there is no further parent.
 
     This covers:
       - DUT child units (parent_production_item on TOBC)
-      - Partial Bundle reduced-good parent bundles (parent_production_item / parent_bundle_configuration)
+      - Partial Bundle reduced-good parent bundles
     """
     if not start_pi_name:
         return []
@@ -161,27 +161,47 @@ def tag_travel_history(tag_number):
             order_by="logged_time asc, scan_time asc"
         )
 
-        # --- NEW: hide the *last* log of each parent PI ---
+        # Group logs by PI for trimming rules
         logs_by_pi = {}
         for log in scan_logs:
             logs_by_pi.setdefault(log.production_item, []).append(log)
 
         skip_logs = set()
+
+        # --- Rule A: hide the last log of each "parent PI" (DUT / partial bundle parents) ---
         for pi in parent_production_items:
             if pi == production_item_name:
                 # Never trim the current PI
                 continue
             if pi in logs_by_pi and logs_by_pi[pi]:
-                # Mark the *last* log of each parent PI to be hidden
                 last_log = logs_by_pi[pi][-1]
                 skip_logs.add(last_log.name)
-        # ---------------------------------------------------
+
+        # --- Rule B: for this tag, any PI that previously held this tag is also a "parent" ---
+        # Get tag usage history in chronological order
+        tag_maps = frappe.get_all(
+            "Production Item Tag Map",
+            filters={"tracking_tag": tag_id},
+            fields=["production_item"],
+            order_by="creation asc"
+        )
+        tag_pi_order = [r.production_item for r in tag_maps]
+
+        # All but the last mapping are "previous owners" – hide *their* last log as well
+        for pi in tag_pi_order[:-1]:
+            if pi == production_item_name:
+                # current PI should never be trimmed here
+                continue
+            if pi in logs_by_pi and logs_by_pi[pi]:
+                last_log = logs_by_pi[pi][-1]
+                skip_logs.add(last_log.name)
+        # ------------------------------------------------------------------------------
 
         item_flow_data = []
         prev_cell = None
 
         for log in scan_logs:
-            # Skip the final “handover” operation of parent bundles
+            # Skip the final “handover/split” operation of parent bundles / previous tag owners
             if log.name in skip_logs:
                 continue
 
