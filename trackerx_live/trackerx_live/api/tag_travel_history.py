@@ -3,6 +3,9 @@ from frappe import _
 from frappe.utils import now_datetime
 import pytz
 
+# Reuse DUT/partial-bundle parent resolution from SOP module
+from trackerx_live.trackerx_live.utils.sequence_of_operation import _parent_pi_of
+
 
 def format_datetime(dt):
     """Format datetime to yyyy-MM-dd'T'HH:mm:ss.SSS (no timezone)"""
@@ -11,6 +14,33 @@ def format_datetime(dt):
     if dt.tzinfo is not None:
         dt = dt.astimezone(pytz.UTC).replace(tzinfo=None)
     return dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
+
+
+def _get_parent_pi_chain_via_sop_helpers(start_pi_name: str):
+    """
+    Build a parent chain using the same logic as SOP:
+    repeatedly call _parent_pi_of() until there is no further parent.
+
+    This covers:
+      - DUT child units (parent_production_item on TOBC)
+      - Partial Bundle reduced-good parent bundles (parent_production_item / parent_bundle_configuration)
+    """
+    if not start_pi_name:
+        return []
+
+    parents = []
+    seen = set()
+
+    current = start_pi_name
+    while current and current not in seen:
+        seen.add(current)
+        parent_pi = _parent_pi_of(current)
+        if not parent_pi or parent_pi in seen:
+            break
+        parents.append(parent_pi)
+        current = parent_pi
+
+    return parents
 
 
 @frappe.whitelist()
@@ -55,12 +85,22 @@ def tag_travel_history(tag_number):
 
         coupled_status = "active" if is_active else "unlinked"
 
-        # Get parent items (if any) and build the list of all related PI names
+        # Get parent items (if any) via Switch Log
         from trackerx_live.trackerx_live.utils.switch_log_util import get_all_parent_production_items
-        parent_production_items = get_all_parent_production_items(production_item_name=production_item_name) or []
-        all_production_items = list({*parent_production_items, production_item_name})  # unique
+        switchlog_parents = get_all_parent_production_items(
+            production_item_name=production_item_name
+        ) or []
 
-        # Latest quality status at current operation (if set)
+        # Additional ancestry via SOP's DUT/Partial-bundle helper
+        sop_parents = _get_parent_pi_chain_via_sop_helpers(production_item_name)
+
+        # Unique union of both sources
+        parent_production_items = list({*switchlog_parents, *sop_parents})
+
+        # Unique union of this PI + all parents
+        all_production_items = list({*parent_production_items, production_item_name})
+
+        # Latest quality status at current operation (if set) for the CURRENT PI
         quality_status = None
         if production_item_doc.current_operation:
             quality_status = frappe.db.get_value(
@@ -93,7 +133,9 @@ def tag_travel_history(tag_number):
             "unitComponentType": production_item_doc.type,
             "sizeAndWidth": production_item_doc.size,
             "productionUnitType": (
-                "Bundle" if (production_item_doc.type == "Component" or production_item_doc.bundle_configuration) else "Unit"
+                "Bundle"
+                if (production_item_doc.type == "Component" or production_item_doc.bundle_configuration)
+                else "Unit"
             )
         }
 
@@ -163,11 +205,13 @@ def tag_travel_history(tag_number):
                 "processId": log.operation,
                 "process": log.operation,
                 "processType": process_type,
-                "rfid": display_tag_number,
+                "rfid": display_tag_number,  # always show the CURRENT tag number for the journey
                 "type": log.log_type,
                 "parentTagNo": None,
                 "productionUnitType": (
-                    "Bundle" if (production_item_doc.type == "Component" or production_item_doc.bundle_configuration) else "Unit"
+                    "Bundle"
+                    if (production_item_doc.type == "Component" or production_item_doc.bundle_configuration)
+                    else "Unit"
                 ),
                 "decoupledType": production_item_doc.unlinked_source,
                 "defects": defects or [],
