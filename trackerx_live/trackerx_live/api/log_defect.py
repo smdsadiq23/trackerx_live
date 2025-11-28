@@ -437,7 +437,7 @@ def reduced_the_bundle_to_good_units_bundle(parent_scan, parent_prod, parent_bc,
     # update status of the old parent prod
     parent_prod.status = "Switched"
     parent_prod.tracking_status = "Unlinked"
-    parent_prod.unlinked_source = "Partial Bundle Unlink"
+    parent_prod.unlinked_source = "Partial Bundle Flow"
     parent_prod.save(ignore_permissions=True)
 
     # unlink the tag from the old mapping
