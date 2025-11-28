@@ -398,7 +398,7 @@ def reclassify(production_item_name, defective_units):
         # Validate new status
         valid_statuses = ["SP Rework", "SP Pass", "SP Rejected", "SP Recut"]
         defective_unit = defective_units[0]
-        #TODO currently supporting only for DUT on so only one unit classfication no bundle classfication, so picking the only one obhect
+        # TODO currently supporting only for DUT ON so only one unit classification
         if defective_unit.get("status") not in valid_statuses:
             frappe.throw(f"Invalid status. Must be one of: {', '.join(valid_statuses)}", frappe.ValidationError)
         
@@ -406,12 +406,12 @@ def reclassify(production_item_name, defective_units):
         frappe.db.begin()
         
         try:
-            # Mark old scan log as cancelled
+            # Mark old scan log as overridden (SP override)
             old_scan_log.log_status = "SP Override"
             old_scan_log.remarks = f"Overriden by {frappe.session.user} for SP review. Original remarks: {old_scan_log.remarks or 'None'}"
             old_scan_log.save(ignore_permissions=True)
             
-            # Create new scan log
+            # Create new scan log with SP* status
             new_scan_log = frappe.get_doc({
                 "doctype": "Item Scan Log",
                 "production_item": prod_item.name,
@@ -446,6 +446,36 @@ def reclassify(production_item_name, defective_units):
             
             # Update production item with new scan log
             prod_item.last_scan_log = new_scan_log.name
+
+            # ---------- NEW LOGIC: On SP Rejected / SP Recut, complete PI and unlink tag ----------
+            final_status = new_scan_log.status
+
+            if final_status in ("SP Rejected", "SP Recut"):
+                # Mark PI as completed / unlinked
+                prod_item.status = "Completed"
+
+                if hasattr(prod_item, "tracking_status"):
+                    prod_item.tracking_status = "Unlinked"
+
+                if hasattr(prod_item, "unlinked_source"):
+                    prod_item.unlinked_source = final_status
+
+                # Detach direct tag reference on PI, if any
+                if getattr(prod_item, "tracking_tag", None):
+                    prod_item.tracking_tag = None
+
+                # Mark any active tag-map rows as inactive, with deactivation source
+                frappe.db.sql(
+                    """
+                    UPDATE `tabProduction Item Tag Map`
+                    SET is_active = 0,
+                        deactivated_source = %s
+                    WHERE production_item = %s
+                    """,
+                    (final_status, prod_item.name),
+                )
+            # ---------------------------------------------------------------------
+
             prod_item.save(ignore_permissions=True)
             
             # Commit transaction
