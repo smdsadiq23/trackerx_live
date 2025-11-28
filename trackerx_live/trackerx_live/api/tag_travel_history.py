@@ -85,20 +85,31 @@ def tag_travel_history(tag_number):
 
         coupled_status = "active" if is_active else "unlinked"
 
-        # Get parent items (if any) via Switch Log
+        # 1) FAMILY: all PIs with the same production_item_number
+        family_pi_names = set()
+        base_number = production_item_doc.production_item_number or None
+        if base_number:
+            pi_rows = frappe.get_all(
+                "Production Item",
+                filters={"production_item_number": base_number},
+                pluck="name"
+            )
+            family_pi_names.update(pi_rows or [])
+
+        # 2) PARENTS via Switch Log
         from trackerx_live.trackerx_live.utils.switch_log_util import get_all_parent_production_items
         switchlog_parents = get_all_parent_production_items(
             production_item_name=production_item_name
         ) or []
 
-        # Additional ancestry via SOP's DUT/Partial-bundle helper
+        # 3) Additional ancestry via SOP's DUT/Partial-bundle helper
         sop_parents = _get_parent_pi_chain_via_sop_helpers(production_item_name)
 
-        # Unique union of both sources
-        parent_production_items = list({*switchlog_parents, *sop_parents})
-
-        # Unique union of this PI + all parents
-        all_production_items = list({*parent_production_items, production_item_name})
+        # Unique union of all sources + current PI itself
+        parent_production_items = set(switchlog_parents) | set(sop_parents)
+        all_production_items = (
+            family_pi_names | parent_production_items | {production_item_name}
+        )
 
         # Latest quality status at current operation (if set) for the CURRENT PI
         quality_status = None
@@ -139,10 +150,10 @@ def tag_travel_history(tag_number):
             )
         }
 
-        # Full travel history across this PI and its parents
+        # Full travel history across this PI, its “family”, and its parents
         scan_logs = frappe.get_all(
             "Item Scan Log",
-            filters={"production_item": ("in", all_production_items)},
+            filters={"production_item": ("in", list(all_production_items))},
             fields=[
                 "name", "operation", "workstation", "physical_cell", "scanned_by",
                 "scan_time", "logged_time", "status", "remarks", "log_type", "log_status"
