@@ -346,9 +346,11 @@ def reduced_the_bundle_to_good_units_bundle(parent_scan, parent_prod, parent_bc,
         fields=["name", "tracking_tag"]
     )
 
+    good_unit_parent_prod_item = None
+
     if reduced_qty > 0:
 
-        #create new parent reduced bc
+        # create new parent reduced bc
         new_parent_bc = frappe.copy_doc(parent_bc)
         new_parent_bc.bundle_quantity = reduced_qty
         new_parent_bc.number_of_bundles = 1
@@ -360,13 +362,17 @@ def reduced_the_bundle_to_good_units_bundle(parent_scan, parent_prod, parent_bc,
 
         # create parent prod item for good units
         good_unit_parent_prod_item = frappe.copy_doc(parent_prod)
-        good_unit_parent_prod_item.bundle_configuration = new_parent_bc
+        # important: link field should store the name, not the doc
+        good_unit_parent_prod_item.bundle_configuration = new_parent_bc.name
         good_unit_parent_prod_item.quantity = reduced_qty
         good_unit_parent_prod_item.source = "Partial Bundle"
         good_unit_parent_prod_item.tracking_status = ""
+        good_unit_parent_prod_item.unlinked_source = None
+        good_unit_parent_prod_item.status = "In Production"
+        good_unit_parent_prod_item.last_scan_log = None
         good_unit_parent_prod_item.insert(ignore_permissions=True)
 
-        #link the tag to this new item
+        # link the tag to this new item
         for mapping in mappings:
             new_bundle_map = frappe.new_doc("Production Item Tag Map")
             new_bundle_map.production_item = good_unit_parent_prod_item.name
@@ -396,32 +402,50 @@ def reduced_the_bundle_to_good_units_bundle(parent_scan, parent_prod, parent_bc,
         item_scan_log.device_id = parent_scan.device_id
         item_scan_log.insert(ignore_permissions=True)
 
-        # add information into switch log
-        all_child_items = unit_child_prod_items.copy()
-        all_child_items.append(new_parent_bc)
+        # update good bundle PI with its last_scan_log
+        good_unit_parent_prod_item.last_scan_log = item_scan_log.name
+        good_unit_parent_prod_item.current_operation = parent_scan.operation
+        good_unit_parent_prod_item.current_workstation = parent_scan.workstation
+        good_unit_parent_prod_item.physical_cell = parent_scan.physical_cell
+        good_unit_parent_prod_item.save(ignore_permissions=True)
 
-        parent_production_items = [parent_prod]
-        child_production_items = all_child_items
+        # --- add information into switch log (this is what powers parent-child chains) ---
         switch_log = frappe.new_doc("Switch Log")
         switch_log.switch_type = "Partial Bundle"
-        switch_log.from_production_items = parent_production_items
-        switch_log.to_production_items = child_production_items
         switch_log.switched_on = frappe.utils.now_datetime()
         switch_log.switched_by = frappe.session.user
         switch_log.remarks = "Partial bundle reduce"
+
+        # FROM: old parent bundle
+        switch_log.append("from_production_items", {
+            "production_item": parent_prod.name
+        })
+
+        # TO: new good bundle
+        switch_log.append("to_production_items", {
+            "production_item": good_unit_parent_prod_item.name
+        })
+
+        # TO: each defective unit child PI
+        for child_pi in unit_child_prod_items:
+            switch_log.append("to_production_items", {
+                "production_item": child_pi.name
+            })
+
         switch_log.insert(ignore_permissions=True)
 
-    #update status of the old parent prod
+    # update status of the old parent prod
     parent_prod.status = "Switched"
     parent_prod.tracking_status = "Unlinked"
-    parent_prod.save()
+    parent_prod.unlinked_source = "Partial Bundle Unlink"
+    parent_prod.save(ignore_permissions=True)
 
-    #unlink the tag from the old mapping
+    # unlink the tag from the old mapping
     for mapping in mappings:
         parent_prod_mapping = frappe.get_doc("Production Item Tag Map", mapping.name)
         parent_prod_mapping.is_active = False
         parent_prod_mapping.deactivated_source = "Partial Bundle Unlink"
-        parent_prod_mapping.save()
+        parent_prod_mapping.save(ignore_permissions=True)
 
 
 @frappe.whitelist()
