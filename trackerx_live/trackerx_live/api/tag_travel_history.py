@@ -3,7 +3,6 @@ from frappe import _
 from frappe.utils import now_datetime
 import pytz
 
-# Reuse DUT/partial-bundle parent resolution from SOP module
 from trackerx_live.trackerx_live.utils.sequence_of_operation import _parent_pi_of
 
 
@@ -155,16 +154,37 @@ def tag_travel_history(tag_number):
             "Item Scan Log",
             filters={"production_item": ("in", list(all_production_items))},
             fields=[
-                "name", "operation", "workstation", "physical_cell", "scanned_by",
-                "scan_time", "logged_time", "status", "remarks", "log_type", "log_status"
+                "name", "production_item", "operation", "workstation", "physical_cell",
+                "scanned_by", "scan_time", "logged_time", "status", "remarks",
+                "log_type", "log_status"
             ],
             order_by="logged_time asc, scan_time asc"
         )
+
+        # --- NEW: hide the *last* log of each parent PI ---
+        logs_by_pi = {}
+        for log in scan_logs:
+            logs_by_pi.setdefault(log.production_item, []).append(log)
+
+        skip_logs = set()
+        for pi in parent_production_items:
+            if pi == production_item_name:
+                # Never trim the current PI
+                continue
+            if pi in logs_by_pi and logs_by_pi[pi]:
+                # Mark the *last* log of each parent PI to be hidden
+                last_log = logs_by_pi[pi][-1]
+                skip_logs.add(last_log.name)
+        # ---------------------------------------------------
 
         item_flow_data = []
         prev_cell = None
 
         for log in scan_logs:
+            # Skip the final “handover” operation of parent bundles
+            if log.name in skip_logs:
+                continue
+
             user = {}
             if log.scanned_by:
                 user = frappe.db.get_value(
