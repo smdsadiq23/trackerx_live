@@ -16,22 +16,48 @@ from trackerx_live.trackerx_live.utils.cell_operator_ws_util import (
 # Helpers
 # ------------------------------
 
+def _generate_unique_pi_number(tracking_order: str) -> str:
+    """
+    Generate a unique production_item_number for this tracking_order.
+
+    Uses Frappe's make_autoname (race-safe via tabSeries) but ALSO
+    checks tabProduction Item to avoid reusing any historical numbers
+    that were created before we switched to series-based logic.
+    """
+    while True:
+        candidate = make_autoname(f"{tracking_order}-.####")
+        exists = frappe.db.exists(
+            "Production Item",
+            {
+                "tracking_order": tracking_order,
+                "production_item_number": candidate,
+            },
+        )
+        if not exists:
+            return candidate
+        # if it exists, loop again and get the next series value
+
+
 def _next_production_item_number(tracking_order: str) -> str:
     """
-    Get the next sequential PI number for a given tracking_order using an autoname series.
-    Pattern: <TRACKING_ORDER>-.####
-    This is race-safe vs. concurrent workers.
+    Backwards-compatible wrapper (if used anywhere else).
     """
-    return make_autoname(f"{tracking_order}-.####")
+    return _generate_unique_pi_number(tracking_order)
 
 
 def _reserve_pi_numbers(tracking_order: str, count: int) -> list[str]:
     """
-    Reserve 'count' production item numbers up-front (race-safe) so that
-    multiple items created in a single request cannot collide with each other.
+    Reserve 'count' UNIQUE production item numbers up-front (race-safe)
+    so that multiple items in one request cannot collide with each other
+    OR with any pre-existing historical records.
     """
     count = int(count or 0)
-    return [make_autoname(f"{tracking_order}-.####") for _ in range(count)]
+    reserved: list[str] = []
+
+    for _ in range(count):
+        reserved.append(_generate_unique_pi_number(tracking_order))
+
+    return reserved
 
 
 def _resolve_next_operation(tracking_order_doc, current_operation: str, component_id: str | None) -> str:

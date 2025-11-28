@@ -406,7 +406,7 @@ def get_defective_unit_threshold(defective_count, limit):
     if limit == 0:
         return "GREEN"
 
-    threshold = get_threshold_percentage
+    threshold = get_threshold_percentage()
     defective_percentage = defective_count * 100 / limit
 
     if defective_percentage >= 100:
@@ -786,8 +786,52 @@ def get_rft_wip_style_operators_count(**kwargs):
         }
     }
 
-def get_rft(workstation, operation, physical_cell):
-    return 90
+def get_rft(workstation=None, operation=None, physical_cell=None):
+    """
+    Calculate Right First Time (RFT) percentage for given filters.
+    
+    RFT % = (Good Pass Count / Total Produced Count) * 100
+    
+    - Good Pass: status = 'Pass'
+    - Total Produced: status IN ('Pass', 'QC Rework', 'QC Rejected', 'QC Recut', 'SP Rework', 'SP Rejected', 'SP Recut')
+    """
+
+    # Time filter: today
+    current_time = now_datetime()
+    start_time = current_time.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_time = current_time.replace(hour=23, minute=59, second=59, microsecond=999999)
+
+    base_filters = {
+        "logged_time": ["between", [start_time, end_time]],
+        "log_status": "Completed"
+    }
+
+    # Apply optional filters
+    if workstation:
+        base_filters["workstation"] = workstation
+    if operation:
+        base_filters["operation"] = operation
+    if physical_cell:
+        base_filters["physical_cell"] = physical_cell
+
+    # === Total Produced Count (Pass + Defect statuses) ===
+    defect_statuses = ['QC Rework', 'QC Rejected', 'QC Recut', 'SP Rework', 'SP Rejected', 'SP Recut']
+    total_filters = base_filters.copy()
+    total_filters["status"] = ["in", ["Pass"] + defect_statuses]
+
+    total_count = frappe.db.count("Item Scan Log", filters=total_filters)
+
+    if total_count == 0:
+        return 0.0  # Avoid division by zero
+
+    # === Good Pass Count ===
+    pass_filters = base_filters.copy()
+    pass_filters["status"] = "Pass"
+    pass_count = frappe.db.count("Item Scan Log", filters=pass_filters)
+
+    # === Calculate RFT %
+    rft_percentage = round((pass_count / total_count) * 100, 2)
+    return rft_percentage
 
 def get_wip(workstation, operation, physical_cell):
     return 1

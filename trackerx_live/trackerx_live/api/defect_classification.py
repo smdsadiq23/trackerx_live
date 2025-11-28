@@ -1,6 +1,6 @@
 """
 QC Production Item Management APIs
-File: trackerx_live/api/qc_management.py
+File: trackerx_live/api/defect_classification.py
 
 This module provides three APIs for QC supervisors to manage production items
 with QC Reject/Recut statuses.
