@@ -42,6 +42,15 @@ _ACTIVATION_ALIASES = {
 # Statuses that represent a rework pass and must NOT block re-entry/duplicates
 _REWORK_STATUSES_NORM = {"qc rework", "sp rework"}
 
+# Statuses that are treated as "OK to move forward" to a different operation
+_PREV_OK_STATUSES_NORM = {
+    "activated",
+    "counted",
+    "pass",
+    "sp pass",
+    "unlink link",
+}
+
 
 def _norm(s: Optional[str]) -> Optional[str]:
     return s.strip().lower() if isinstance(s, str) else None
@@ -147,11 +156,15 @@ class SequenceOfOpeationUtil:
         by ANY non-cancelled log (Draft or Completed) mapped to the route.
       • Outsourced CKP steps are ignored for progression/barrier.
       • For DUT child items, parent + child logs are considered together.
+      • Moving to a DIFFERENT operation requires that the last completed status is one of:
+        Activated, Counted, Pass, SP Pass, Unlink Link.
 
     Strict ON:
       • Enforces exact previous step (skipping outsourced CKP steps) and activation-first.
       • For DUT child items, previous/activation checks consider parent + child logs.
       • Re-entry at the same operation is allowed when last completed status is a Rework.
+      • Moving to a DIFFERENT operation also requires the last completed status to be in the
+        same allowed set as above.
     """
 
     @staticmethod
@@ -252,8 +265,17 @@ class SequenceOfOpeationUtil:
                 return ValidationResult(True, "OK", None, context={"route_count": len(opmap_rows), "map_source": source})
 
             # -----------------------------
+            # Last completed op + status (combined parent + child)
+            # Used for BOTH strict OFF and strict ON
+            # -----------------------------
+            last_op = _last_completed_op_multi(pi_names_for_history)
+            last_status = _last_completed_status_multi(pi_names_for_history)
+            last_status_norm = _norm(last_status)
+
+            # -----------------------------
             # Forward-only rule when strict flow is OFF
             # Use combined (parent + child) logs to compute the barrier index
+            # Also enforce previous-status guard for moving to a DIFFERENT operation
             # -----------------------------
             if not int(settings.get("strict_operation_flow", 0)):
                 # Build a stable "route order index" from sequence_no, and canonicalization helpers
@@ -267,6 +289,32 @@ class SequenceOfOpeationUtil:
                     return norm_to_canon.get(_norm(name))
 
                 target_idx = order_index_map.get(canon_op(operation))
+
+                # -------------------------
+                # Status guard for STRICT OFF:
+                # If we are moving to a DIFFERENT operation than the last completed one,
+                # require that last_status is in the allowed set.
+                # (Same-op scans are allowed so operator can correct a bad status.)
+                # -------------------------
+                if last_op and _norm(last_op) != _norm(operation):
+                    if last_status_norm not in _PREV_OK_STATUSES_NORM:
+                        msg = _(
+                            "Cannot proceed to '{0}' because the last completed status at '{1}' is '{2}'. "
+                            "Previous step must end in one of: Activated, Counted, Pass, SP Pass, Unlink Link."
+                        ).format(operation, last_op, last_status or "Unknown")
+
+                        return ValidationResult(
+                            False,
+                            "STRICT_PREV_REQUIRED",
+                            msg,
+                            expected_prev=None,
+                            last_op=last_op,
+                            context={
+                                "recent_logs": SequenceOfOpeationUtil._recent_logs(pi["name"], 5),
+                                "map_source": source,
+                                "parent_pi": parent_pi,
+                            },
+                        )
 
                 # Compute barrier from combined logs (parent + child), ignoring outsourced CKP ops
                 barrier_idx, barrier_details = _max_route_index_reached_multi(
@@ -304,14 +352,35 @@ class SequenceOfOpeationUtil:
             # Use combined (parent + child) logs for last_op/status
             # -----------------------------
             expected_prev = SequenceOfOpeationUtil._prev_op_from_map(opmap_rows, operation)
-            last_op = _last_completed_op_multi(pi_names_for_history)
-            last_status = _last_completed_status_multi(pi_names_for_history)
-            last_status_norm = _norm(last_status)
 
             # Re-entry allowance: if the most recent completed op equals the current op
             # AND that last status is a rework-type, permit this scan (one-step re-entry)
             if _norm(last_op) == _norm(operation) and last_status_norm in _REWORK_STATUSES_NORM:
                 return ValidationResult(True, "OK", None, context={"route_count": len(opmap_rows), "map_source": source, "parent_pi": parent_pi})
+
+            # -----------------------------
+            # Status guard for STRICT ON:
+            # If moving to a DIFFERENT operation, require last_status to be in allowed set.
+            # -----------------------------
+            if last_op and _norm(last_op) != _norm(operation):
+                if last_status_norm not in _PREV_OK_STATUSES_NORM:
+                    msg = _(
+                        "Cannot proceed to '{0}' because the last completed status at '{1}' is '{2}'. "
+                        "Previous step must end in one of: Activated, Counted, Pass, SP Pass, Unlink Link."
+                    ).format(operation, last_op, last_status or "Unknown")
+
+                    return ValidationResult(
+                        False,
+                        "STRICT_PREV_REQUIRED",
+                        msg,
+                        expected_prev,
+                        last_op,
+                        {
+                            "recent_logs": SequenceOfOpeationUtil._recent_logs(pi["name"], 5),
+                            "map_source": source,
+                            "parent_pi": parent_pi,
+                        },
+                    )
 
             # Activation satisfied if last op is activation-like OR any activation-status log exists
             last_was_activation = _is_activation_like(last_op) or (last_status_norm == "activated")
