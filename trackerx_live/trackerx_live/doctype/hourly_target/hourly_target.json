@@ -21,7 +21,9 @@
   "working_time_in_mins",
   "produced_minutes",
   "available_minutes",
-  "target_minutes"
+  "target_minutes",
+  "operation_wip_qty",
+  "cell_wip_qty"
  ],
  "fields": [
   {
@@ -112,12 +114,22 @@
    "fieldname": "available_minutes",
    "fieldtype": "Float",
    "label": "Available Minutes"
+  },
+  {
+   "fieldname": "operation_wip_qty",
+   "fieldtype": "Float",
+   "label": "Operation WIP Qty"
+  },
+  {
+   "fieldname": "cell_wip_qty",
+   "fieldtype": "Float",
+   "label": "Cell WIP Qty"
   }
  ],
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2025-10-23 11:43:39.343042",
+ "modified": "2025-11-29 12:52:42.517990",
  "modified_by": "Administrator",
  "module": "TrackerX Live",
  "name": "Hourly Target",
