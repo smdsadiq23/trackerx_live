@@ -460,10 +460,6 @@ def reclassify(production_item_name, defective_units):
                 if hasattr(prod_item, "unlinked_source"):
                     prod_item.unlinked_source = final_status
 
-                # Detach direct tag reference on PI, if any
-                if getattr(prod_item, "tracking_tag", None):
-                    prod_item.tracking_tag = None
-
                 # Mark any active tag-map rows as inactive, with deactivation source
                 frappe.db.sql(
                     """
