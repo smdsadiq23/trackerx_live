@@ -974,39 +974,69 @@ def get_rft(workstation=None, operation=None, physical_cell=None):
 
 def get_wip(workstation, operation, physical_cell):
     """
-    Operation WIP for this cell (optionally sliced by workstation).
+    Operation WIP (inter-cell aware).
 
-    Definition:
-      WIP(op) = pieces that:
-        - have a COMPLETED log at the previous in-house operation
-          with status in GOOD_WIP_STATUSES; AND
-        - do NOT have ANY completed log at this operation yet
-          (even if that log is a defect status).
+    For a given operation:
+
+      WIP(op) = number of Production Items that:
+        1) Have at least one COMPLETED log at ANY non-outsourced
+           previous operation in the Operation Map
+           with status in GOOD_WIP_STATUSES; AND
+        2) Do NOT have ANY COMPLETED log at this operation yet
+           (even if that log is a defect status).
 
     Notes:
-      - Previous operation is derived from CKP + Operation Map + Physical Cell Operation,
-        ignoring outsourced operations.
-      - physical_cell is mandatory; workstation is optional and only used to
-        filter "current operation" logs (previous op is aggregated across all WS in the cell).
+      - Previous operations are derived purely from Operation Map
+        (parent = CKP), ignoring outsourced operations defined in
+        'Cut Kit Operations' (production_type = 'Outsourced').
+      - physical_cell is ignored here on purpose so that WIP works
+        across cells (e.g., cutting → sewing).
+      - If `workstation` is provided, we only look at current-op
+        scans done at that workstation; previous-op scans are
+        aggregated across all workstations.
     """
-    if not operation or not physical_cell:
+    import frappe
+
+    if not operation:
         return 0
 
-    # Resolve CKP for this cell
-    ckp_name, _, _ = _get_cell_ckp_and_ends(physical_cell)
-    if not ckp_name:
+    # 1) Find previous in-house operations from Operation Map (global, not per cell)
+    opmap_rows = frappe.get_all(
+        "Operation Map",
+        filters={"next_operation": operation},
+        fields=["operation", "parent"],
+    )
+    if not opmap_rows:
         return 0
 
-    # Previous in-house operation for this cell
-    prev_op = _prev_inhouse_op_for_cell(ckp_name, physical_cell, operation)
-    if not prev_op:
-        # No previous in-house op => nothing to be "in WIP" for this op
+    prev_ops = set()
+    for r in opmap_rows:
+        prev_op = r.get("operation")
+        ckp_name = r.get("parent")
+        if not prev_op:
+            continue
+
+        # Check if this prev_op is marked as Outsourced in CKP
+        is_outsourced = frappe.db.exists(
+            "Cut Kit Operations",
+            {
+                "parent": ckp_name,
+                "operation": prev_op,
+                "production_type": "Outsourced",
+            },
+        )
+        if is_outsourced:
+            continue
+
+        prev_ops.add(prev_op)
+
+    if not prev_ops:
+        # No in-house previous operation for this op
         return 0
 
-    # 1) All items that have "good" completed logs at the previous op
+    # 2) All items that have "good" completed logs at *any* previous op
     prev_filters = {
-        "physical_cell": physical_cell,
-        "operation": prev_op,
+        "operation": ["in", list(prev_ops)],
         "log_status": "Completed",
         "status": ["in", list(GOOD_WIP_STATUSES)],
     }
@@ -1020,14 +1050,14 @@ def get_wip(workstation, operation, physical_cell):
     if not prev_items:
         return 0
 
-    # 2) Items that already have ANY completed log at the current op
+    # 3) Items that already have ANY completed log at the current op
+    #    (any status, including defects → not WIP)
     curr_filters = {
-        "physical_cell": physical_cell,
         "operation": operation,
         "log_status": "Completed",
         "production_item": ["in", list(prev_items)],
     }
-    # If WIP per workstation is desired, only current-op logs are sliced by WS
+    # Optional slice by current workstation
     if workstation:
         curr_filters["workstation"] = workstation
 
@@ -1039,7 +1069,7 @@ def get_wip(workstation, operation, physical_cell):
     )
     curr_items = {r.get("production_item") for r in curr_rows if r.get("production_item")}
 
-    # 3) WIP = good at previous op, not yet scanned (in any status) at current op
+    # 4) WIP = good at previous op, not yet scanned at current op
     wip_items = prev_items - curr_items
     return len(wip_items)
 
