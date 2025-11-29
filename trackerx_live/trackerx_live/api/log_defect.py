@@ -59,7 +59,7 @@ def log_defective_units(scan_id=None, defective_units=None, device_id=None):
     try:
         if not (scan_id and defective_units is not None):
             frappe.throw(
-                f"Missing required parameters: scan_id, defective_units",
+                "Missing required parameters: scan_id, defective_units",
                 frappe.ValidationError
             )
 
@@ -71,7 +71,7 @@ def log_defective_units(scan_id=None, defective_units=None, device_id=None):
         parent_prod_name = parent_scan.get("production_item")
         if not parent_prod_name:
             frappe.throw(
-                f"Parent scan does not have linked Production Item",
+                "Parent scan does not have linked Production Item",
                 frappe.ValidationError
             )
 
@@ -105,7 +105,7 @@ def log_defective_units(scan_id=None, defective_units=None, device_id=None):
         parent_scan.dut = "ON" if is_dut_on else "OFF"
 
         # DUT is OFF
-        ''' add all the defective units against the same bundle '''
+        # add all the defective units against the same bundle
         if not is_dut_on:
             for unit in defective_units:
                 unit_defect_type = (unit.get("defect_type") or "QC Rework").strip()
@@ -133,7 +133,7 @@ def log_defective_units(scan_id=None, defective_units=None, device_id=None):
 
         # DUT On
         else:
-            ''' DUT is ON so add the defective units for each of the units seperatly'''
+            # DUT is ON so add the defective units for each of the units separately
             parent_scan.remarks = f"DUT was ON, so defective units logged on the diff child units, parital bundle config: {is_partial_bundle_allowed} "
             parent_scan.status = "DUT Parent Defect"
             parent_scan.save(ignore_permissions=True)
@@ -154,7 +154,11 @@ def log_defective_units(scan_id=None, defective_units=None, device_id=None):
 
             # Check if the bundle configuration is already created from this parent bundle parent_production_item
             frappe.get_doc("Tracking Order Bundle Configuration", parent_prod.get("bundle_configuration"))
-            prev_child_bc_id = frappe.db.get_value('Tracking Order Bundle Configuration', {'parent_production_item': parent_prod.name}, 'name')
+            prev_child_bc_id = frappe.db.get_value(
+                "Tracking Order Bundle Configuration",
+                {"parent_production_item": parent_prod.name},
+                "name"
+            )
 
             if prev_child_bc_id:
                 child_bc = frappe.get_doc("Tracking Order Bundle Configuration", prev_child_bc_id)
@@ -179,14 +183,67 @@ def log_defective_units(scan_id=None, defective_units=None, device_id=None):
 
             child_bc_name = child_bc.name
 
+            # ---------------------------
+            # NEW GUARD: limit total defective units <= bundle quantity
+            # ---------------------------
+            bundle_qty = int(parent_bc.bundle_quantity or parent_prod.quantity or 0)
+            existing_defective_count = 0
+            if prev_child_bc_id:
+                existing_defective_count = frappe.db.count(
+                    "Production Item",
+                    {"bundle_configuration": prev_child_bc_id}
+                )
+            new_count = len(defective_units)
+            total_after = existing_defective_count + new_count
+
+            if bundle_qty and total_after > bundle_qty:
+                frappe.throw(
+                    f"You are trying to log {total_after} defective units "
+                    f"(existing: {existing_defective_count}, new: {new_count}) "
+                    f"but bundle quantity is {bundle_qty}. "
+                    f"Please check the defective units count.",
+                    frappe.ValidationError,
+                )
+
             child_prod_items = []
+
+            # small helper to assert tag is not already actively mapped anywhere
+            def _assert_tag_not_in_use(tag_docname: str, tag_number: str):
+                existing_map = frappe.db.get_value(
+                    "Production Item Tag Map",
+                    {"tracking_tag": tag_docname, "is_active": 1},
+                    ["name", "production_item"],
+                    as_dict=True,
+                )
+                if existing_map:
+                    pi_info = frappe.db.get_value(
+                        "Production Item",
+                        existing_map["production_item"],
+                        ["production_item_number", "tracking_order"],
+                        as_dict=True,
+                    )
+                    pi_label = None
+                    to_label = None
+                    if pi_info:
+                        pi_label = pi_info.get("production_item_number") or existing_map["production_item"]
+                        to_label = pi_info.get("tracking_order")
+                    else:
+                        pi_label = existing_map["production_item"]
+
+                    msg_to = f" in Tracking Order {to_label}" if to_label else ""
+                    msg = (
+                        f"Tag {tag_number} is already used for Production Item {pi_label}{msg_to}. "
+                        f"It must be a DUT tag from this bundle only. Please use a fresh tag."
+                    )
+                    frappe.throw(msg, frappe.ValidationError)
+
             for unit in defective_units:
                 unit_defect_type = (unit.get("defect_type") or "QC Rework").strip()
 
                 tag_value = unit.get("tag") or unit.get("tag_number")
                 if not tag_value:
                     frappe.throw(
-                        f"Missing tag number for defective unit. User must provide tag.",
+                        "Missing tag number for defective unit. User must provide tag.",
                         frappe.ValidationError
                     )
 
@@ -196,9 +253,22 @@ def log_defective_units(scan_id=None, defective_units=None, device_id=None):
                     or ""
                 ).strip()
 
-                tag_name = frappe.db.get_value("Tracking Tag", {"tag_number": tag_value}, "name")
+                # First, see if the tag already exists
+                existing_tag = frappe.db.get_value(
+                    "Tracking Tag",
+                    {"tag_number": tag_value},
+                    ["name"],
+                    as_dict=True,
+                )
 
-                if not tag_name:
+                tag_name = None
+
+                if existing_tag:
+                    # If tag exists, make sure it's NOT already actively mapped anywhere
+                    _assert_tag_not_in_use(existing_tag["name"], tag_value)
+                    tag_name = existing_tag["name"]
+                else:
+                    # Create new tag doc
                     try:
                         tag_doc = frappe.get_doc({
                             "doctype": "Tracking Tag",
@@ -213,8 +283,16 @@ def log_defective_units(scan_id=None, defective_units=None, device_id=None):
                         tag_doc.insert(ignore_permissions=True)
                         tag_name = tag_doc.name
                     except frappe.DuplicateEntryError:
+                        # Race condition safety: tag got created by someone else just now
                         frappe.db.rollback()
                         tag_name = frappe.db.get_value("Tracking Tag", {"tag_number": tag_value}, "name")
+                        if not tag_name:
+                            frappe.throw(
+                                f"Failed to find or create Tracking Tag for value: {tag_value}",
+                                frappe.ValidationError
+                            )
+                        # Now that we found it, verify it's not in use
+                        _assert_tag_not_in_use(tag_name, tag_value)
 
                 if not tag_name:
                     frappe.throw(
@@ -311,7 +389,7 @@ def log_defective_units(scan_id=None, defective_units=None, device_id=None):
                 seq += 1
 
             if is_partial_bundle_allowed:
-                ''' Partial bundle is enabled, so reduced the bundles to good units and mark them as passed '''
+                # Partial bundle is enabled, so reduce the bundles to good units and mark them as passed
                 reduced_the_bundle_to_good_units_bundle(parent_scan, parent_prod, parent_bc, defective_units, is_dut_on, child_prod_items)
 
             frappe.db.commit()
@@ -453,7 +531,7 @@ def unit_scan(production_item_id=None, scan_id=None, unit_tag=None, existing_def
     try:
         if not scan_id or not unit_tag:
             frappe.throw(
-                f"Oops something went wrong from our end, Please contact system admin, required info empty"
+                "Oops something went wrong from our end, Please contact system admin, required info empty"
             )
 
         # Get the scan & PI to SOP-check the context
@@ -470,8 +548,6 @@ def unit_scan(production_item_id=None, scan_id=None, unit_tag=None, existing_def
         )
         # ------------------------------------------------
 
-        #TODO
-        #Check if the unit tag already used for any, if used then it must be used as DUT tag from this bundle only, otherwise throw error
         tag = frappe.db.get_value(
             "Tracking Tag",
             {"tag_number": unit_tag},
@@ -492,11 +568,8 @@ def unit_scan(production_item_id=None, scan_id=None, unit_tag=None, existing_def
         if not tag_map:
             return "Success"
 
-        #TODO
-        #If its the new tag then it must not create more unit tags than the bundle quantity, use existing defective units (local) and existing db together to verify
-
-        #TODO
-        #if all the above validations pass, then just return as valid possible item, we must return item number of this tag, if new possible item number for now
+        # TODO
+        # if all the above validations pass, then just return as valid possible item, we must return item number of this tag, if new possible item number for now
 
         return "Success"
 
