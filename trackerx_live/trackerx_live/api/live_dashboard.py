@@ -891,18 +891,10 @@ def get_rft(workstation=None, operation=None, physical_cell=None):
 
     RFT % = (First-Time Good Pieces / Total Produced Pieces) * 100
 
-    - We consider per-piece logic (per Production Item), not per-scan.
-    - For each Production Item, we look at all COMPLETED logs for today
-      where status IN (Pass + defect statuses).
-    - If the **first** such status for that PI is 'Pass' => counted as
-      First-Time Good.
-    - Defect statuses:
-        'QC Rework', 'QC Rejected', 'QC Recut',
-        'SP Rework', 'SP Rejected', 'SP Recut'
-    - DUT ON/OFF is naturally handled:
-        • DUT OFF: bundle with earlier defects before Pass => fails FTR.
-        • DUT ON: child PIs carry defect statuses; they will count in
-          denominator but not as FTR.
+    - First-Time Good Pieces: sum of Production Item.quantity for items whose
+      *first* COMPLETED log today (with status in Pass + defect statuses)
+      is 'Pass'.
+    - Total Produced Pieces: sum of Production Item.quantity for all such items.
     """
 
     # Time filter: today
@@ -910,7 +902,7 @@ def get_rft(workstation=None, operation=None, physical_cell=None):
     start_time = current_time.replace(hour=0, minute=0, second=0, microsecond=0)
     end_time = current_time.replace(hour=23, minute=59, second=59, microsecond=999999)
 
-    # Base filters
+    # Base filters on Item Scan Log
     base_filters = {
         "logged_time": ["between", [start_time, end_time]],
         "log_status": "Completed",
@@ -922,10 +914,14 @@ def get_rft(workstation=None, operation=None, physical_cell=None):
     if physical_cell:
         base_filters["physical_cell"] = physical_cell
 
-    defect_statuses = ['QC Rework', 'QC Rejected', 'QC Recut', 'SP Rework', 'SP Rejected', 'SP Recut']
-    all_statuses = ['Pass'] + defect_statuses
+    defect_statuses = [
+        "QC Rework", "QC Rejected", "QC Recut",
+        "SP Rework", "SP Rejected", "SP Recut",
+    ]
+    all_statuses = ["Pass"] + defect_statuses
 
     try:
+        # Sorted so the first row per production_item is the earliest status today
         rows = frappe.get_all(
             "Item Scan Log",
             filters={**base_filters, "status": ["in", all_statuses]},
@@ -939,37 +935,42 @@ def get_rft(workstation=None, operation=None, physical_cell=None):
     if not rows:
         return 0.0
 
-    total_items = set()
-    first_time_good = 0
-
-    current_pi = None
-    current_pi_first_status = None
-
+    # Map: production_item -> first status seen today
+    first_status_by_pi = {}
     for r in rows:
         pi = r.get("production_item")
         if not pi:
             continue
+        if pi not in first_status_by_pi:
+            first_status_by_pi[pi] = r.get("status")
 
-        total_items.add(pi)
-
-        if pi != current_pi:
-            # new PI encountered
-            # evaluate previous PI
-            if current_pi is not None and current_pi_first_status == "Pass":
-                first_time_good += 1
-
-            current_pi = pi
-            current_pi_first_status = r.get("status")
-
-    # check last PI
-    if current_pi is not None and current_pi_first_status == "Pass":
-        first_time_good += 1
-
-    denom = len(total_items)
-    if denom == 0:
+    if not first_status_by_pi:
         return 0.0
 
-    return round((first_time_good / denom) * 100, 2)
+    # Fetch quantities for all involved Production Items in one query
+    pi_names = list(first_status_by_pi.keys())
+    qty_map = {}
+    for pi_row in frappe.get_all(
+        "Production Item",
+        filters={"name": ["in", pi_names]},
+        fields=["name", "quantity"]
+    ):
+        # default to 1 if quantity is null/0
+        qty_map[pi_row.name] = pi_row.quantity or 1
+
+    total_qty = 0
+    good_qty = 0
+
+    for pi, first_status in first_status_by_pi.items():
+        qty = qty_map.get(pi, 1) or 1  # safety fallback = 1
+        total_qty += qty
+        if first_status == "Pass":
+            good_qty += qty
+
+    if total_qty == 0:
+        return 0.0
+
+    return round((good_qty / total_qty) * 100, 2)
 
 
 def get_wip(workstation, operation, physical_cell):
