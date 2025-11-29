@@ -160,7 +160,7 @@ def scan_item(tags, workstation, scan_source="QC", remarks=None):
             is_rework_last = last_scan_log_doc.status in ("QC Rework",) if last_scan_log_doc else False
 
             if is_defective_last and not is_rework_last:
-                frappe.throw(f"This Unit/Bundle is rejected by QC at {last_scan_log_doc.current_operation}")
+                frappe.throw(f"This Unit/Bundle is rejected by QC at {last_scan_log_doc.operation}")
 
             if production_item_doc.tracking_status == "Defective Unit Tagging" and not is_defective_last:
                 frappe.throw(
