@@ -11,7 +11,7 @@ logger = frappe.logger("target_scheduler")
 logger.setLevel(logging.INFO)
 
 # WIP helpers
-from trackerx_live.trackerx_live.api.output_count import get_wip, get_cell_wip
+from trackerx_live.trackerx_live.api.live_dashboard import get_wip, get_cell_wip
 
 
 # prefer frappe.enqueue for background tasks rather than raw threading
@@ -281,7 +281,7 @@ def calculate_cell_target(cell_name: str, minute_from, minute_to, hours_from, ho
                             "defective_unit_limit",
                             "defects_limit",
                             "cell_sam_per_minutes",
-                            "operation_witp_qty",
+                            "operation_wip_qty",
                             "cell_wip_qty",
                         ],
                     )
@@ -322,7 +322,7 @@ def calculate_cell_target(cell_name: str, minute_from, minute_to, hours_from, ho
                                              `produced_minutes` = %s,
                                              `available_minutes` = %s,
                                              `target_minutes` = %s,
-                                             `operation_witp_qty` = %s,
+                                             `operation_wip_qty` = %s,
                                              `cell_wip_qty` = %s
                                          WHERE name = %s""",
                             (
@@ -368,7 +368,7 @@ def calculate_cell_target(cell_name: str, minute_from, minute_to, hours_from, ho
                             new_record.target * new_record.cell_sam_per_minutes
                         )
                         # WIP snapshots
-                        new_record.operation_witp_qty = op_wip
+                        new_record.operation_wip_qty = op_wip
                         new_record.cell_wip_qty = cell_wip
                         new_record.insert(ignore_permissions=True)
 
