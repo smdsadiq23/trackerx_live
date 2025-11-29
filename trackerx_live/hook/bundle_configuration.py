@@ -55,39 +55,46 @@ def create_tracking_order_from_bundle_creation(doc, method=None):
                     main_component = comp_row.component_name
                     break                    
 
-        total_quantity = 0
+        # total_quantity = 0
         # Create Bundle Configurations from Bundle Creation Items
         
-        for bundle_item in doc.table_bundle_creation_item:
-            if bundle_item.no_of_bundles and bundle_item.unitsbundle:
-                qty = bundle_item.shade_cut_quantity if bundle_item.shade_cut_quantity > 0 else bundle_item.cut_quantity
-                full_bundles =math.floor(qty / bundle_item.unitsbundle)
 
-                bundle_config_row = frappe.new_doc("Tracking Order Bundle Configuration")
-                bundle_config_row.bc_name = f"BC-{bundle_item.size}-{bundle_item.shade}"
-                name_generator_list = ["BC", bundle_item.size ]
-                if bundle_item.shade:
-                    name_generator_list.append(bundle_item.shade)
-                    name_generator_list.append(str(bundle_item.idx))
-                bc_name = "-".join(name_generator_list)
-                bundle_config_row.bc_name = bc_name
-                bundle_config_row.size = bundle_item.size
-                bundle_config_row.bundle_quantity = bundle_item.unitsbundle
-                bundle_config_row.number_of_bundles = full_bundles
-                bundle_config_row.component = "__Default__"
-                bundle_config_row.production_type = "Bundle"
-                bundle_config_row.parent = tracking_order.name
-                bundle_config_row.parenttype = "Tracking Order"
-                bundle_config_row.parentfield = "bundle_configurations"
-                bundle_config_row.source = "Configuration"
-                bundle_config_row.work_order = bundle_item.work_order
-                bundle_config_row.sales_order = bundle_item.sales_order
-                bundle_config_row.shade = bundle_item.shade
+            for bundle_item in doc.table_bundle_creation_item:
+                # Only require the two core inputs to exist on the row
+                if not (getattr(bundle_item, "no_of_bundles", None) and getattr(bundle_item, "unitsbundle", None)):
+                    continue
 
-                total_quantity += bundle_config_row.bundle_quantity * bundle_config_row.number_of_bundles
-                
-                
-                tracking_order.bundle_configurations.append(bundle_config_row)
+                # bc_name generation (allowed calc)
+                name_parts = ["BC", bundle_item.size]
+                if getattr(bundle_item, "shade", None):
+                    name_parts.append(bundle_item.shade)
+                    name_parts.append(str(bundle_item.idx))
+                bc_name = "-".join([str(p) for p in name_parts if p])
+
+                bc_row = frappe.new_doc("Tracking Order Bundle Configuration")
+                bc_row.bc_name = bc_name
+
+                # STRICT COPY from Bundle Creation (no computations)
+                bc_row.size = bundle_item.size
+                bc_row.bundle_quantity = bundle_item.unitsbundle           # copy
+                bc_row.number_of_bundles = bundle_item.no_of_bundles       # copy
+                bc_row.component = "__Default__"
+                bc_row.production_type = "Bundle"
+
+                # parent linkage
+                bc_row.parent = tracking_order.name
+                bc_row.parenttype = "Tracking Order"
+                bc_row.parentfield = "bundle_configurations"
+
+                # provenance
+                bc_row.source = "Configuration"
+                bc_row.work_order = getattr(bundle_item, "work_order", None)
+                bc_row.sales_order = getattr(bundle_item, "sales_order", None)
+                bc_row.shade = getattr(bundle_item, "shade", None)
+
+                # append as child row
+                tracking_order.bundle_configurations.append(bc_row)
+
 
                 # # add odd bundles if any
                 # pending_units_in_odd_bundle = qty - full_bundles * bundle_item.unitsbundle
@@ -113,6 +120,16 @@ def create_tracking_order_from_bundle_creation(doc, method=None):
                 #     total_quantity += odd_bundle_config_row.bundle_quantity * odd_bundle_config_row.number_of_bundles
 
         
+        total_quantity = 0
+        
+
+        if doc.get("table_bundle_creation_item"):
+            for row in doc.table_bundle_creation_item:
+                units_per_bundle = flt(getattr(row, "unitsbundle", 0))
+                no_of_bundles   = flt(getattr(row, "no_of_bundles", 0))
+                if units_per_bundle > 0 and no_of_bundles > 0:
+                    total_quantity += units_per_bundle * no_of_bundles
+
         tracking_order.quantity = total_quantity
         tracking_order.pending_production_quantity = total_quantity
 
@@ -255,7 +272,6 @@ def create_tracking_order_from_bundle_creation(doc, method=None):
 
 def create_production_items(doc, tracking_order):
 
-
     try:
         # Create bundle configurations for each component
         component_bc_dict = {}
@@ -271,7 +287,7 @@ def create_production_items(doc, tracking_order):
                     component_bundle_configuration.bundle_quantity = bundle_configuration.bundle_quantity
                     component_bundle_configuration.number_of_bundles = bundle_configuration.number_of_bundles
                     component_bundle_configuration.production_type = bundle_configuration.production_type
-                    component_bundle_configuration.component = component.component_name
+                    component_bundle_configuration.component = component.name
                     component_bundle_configuration.parent_component = bundle_configuration.name
                     component_bundle_configuration.parent = tracking_order.name
                     component_bundle_configuration.parenttype = "Tracking Order"

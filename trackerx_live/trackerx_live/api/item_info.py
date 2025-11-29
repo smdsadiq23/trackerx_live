@@ -94,7 +94,7 @@ def get_item_information(tags, workstation, remarks=None):
 
                 last_scan_log_doc = frappe.get_doc("Item Scan Log", production_item_doc.last_scan_log) if production_item_doc.last_scan_log else None
 
-                is_defective_last = last_scan_log_doc.status in ('QC Rework', 'QC Reject', 'QC Recut') if last_scan_log_doc else False
+                is_defective_last = last_scan_log_doc.status in ('QC Rework', 'QC Rejected', 'QC Recut') if last_scan_log_doc else False
                 is_rework_last = last_scan_log_doc.status in ('QC Rework') if last_scan_log_doc else False
 
                 if is_defective_last and not is_rework_last:

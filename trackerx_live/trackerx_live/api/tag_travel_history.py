@@ -3,6 +3,8 @@ from frappe import _
 from frappe.utils import now_datetime
 import pytz
 
+from trackerx_live.trackerx_live.utils.sequence_of_operation import _parent_pi_of
+
 
 def format_datetime(dt):
     """Format datetime to yyyy-MM-dd'T'HH:mm:ss.SSS (no timezone)"""
@@ -13,42 +15,65 @@ def format_datetime(dt):
     return dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3]
 
 
+def _get_parent_pi_chain_via_sop_helpers(start_pi_name: str):
+    """
+    Build a parent chain using SOP helpers:
+    repeatedly call _parent_pi_of() until there is no further parent.
+
+    This covers:
+      - DUT child units (parent_production_item on TOBC)
+      - Partial Bundle reduced-good parent bundles
+    """
+    if not start_pi_name:
+        return []
+
+    parents = []
+    seen = set()
+
+    current = start_pi_name
+    while current and current not in seen:
+        seen.add(current)
+        parent_pi = _parent_pi_of(current)
+        if not parent_pi or parent_pi in seen:
+            break
+        parents.append(parent_pi)
+        current = parent_pi
+
+    return parents
+
+
 @frappe.whitelist()
 def tag_travel_history(tag_number):
     try:
+        # Resolve tag docname from human-readable tag_number
         tag_id = frappe.db.get_value(
             "Tracking Tag",
             {"tag_number": tag_number},
             "name"
         )
-
         if not tag_id:
             frappe.throw(
-                f"Invalid tag! This tag is not activated, Please use activated tag. Contact your supervisor",
+                _("Invalid tag! This tag is not activated, Please use activated tag. Contact your supervisor"),
                 frappe.ValidationError
             )
 
-        production_item_name, is_active = frappe.db.get_value(
+        # Find the most recent mapping to a Production Item (active or not)
+        pitm_row = frappe.db.get_value(
             "Production Item Tag Map",
             {"tracking_tag": tag_id},
-            ["production_item","is_active"],
+            ["production_item", "is_active"],
             order_by="creation desc"
         )
-        
 
-        # production_item_name = frappe.db.get_value(
-        #     "Production Item",
-        #     {"tracking_tag": tag_id},
-        #     "name",
-        #     order_by="creation desc"
-        # )
-
-        if not production_item_name:
+        if not pitm_row:
             frappe.throw(
-                f"No Production Item found for this tag. Please contact your supervisor.",
+                _("No Production Item found for this tag. Please contact your supervisor."),
                 frappe.ValidationError
             )
 
+        production_item_name, is_active = pitm_row
+
+        # Load PI + related docs
         production_item_doc = frappe.get_doc("Production Item", production_item_name)
         tracking_order_doc = frappe.get_doc("Tracking Order", production_item_doc.tracking_order)
         fg_item_doc = frappe.get_doc("Item", tracking_order_doc.item)
@@ -59,25 +84,51 @@ def tag_travel_history(tag_number):
 
         coupled_status = "active" if is_active else "unlinked"
 
-        # get parent items
+        # 1) FAMILY: all PIs with the same production_item_number
+        family_pi_names = set()
+        base_number = production_item_doc.production_item_number or None
+        if base_number:
+            pi_rows = frappe.get_all(
+                "Production Item",
+                filters={"production_item_number": base_number},
+                pluck="name"
+            )
+            family_pi_names.update(pi_rows or [])
+
+        # 2) PARENTS via Switch Log
         from trackerx_live.trackerx_live.utils.switch_log_util import get_all_parent_production_items
-        parent_production_items = get_all_parent_production_items(production_item_name=production_item_name)
+        switchlog_parents = get_all_parent_production_items(
+            production_item_name=production_item_name
+        ) or []
 
-        all_production_items = parent_production_items.copy()
-        all_production_items.append(production_item_name)
+        # 3) Additional ancestry via SOP's DUT/Partial-bundle helper
+        sop_parents = _get_parent_pi_chain_via_sop_helpers(production_item_name)
 
-        quality_status = frappe.db.get_value(
-            "Item Scan Log",
-            {"production_item": production_item_doc.name, "operation": production_item_doc.current_operation},
-            "status",
-            order_by="logged_time desc"
+        # Unique union of all sources + current PI itself
+        parent_production_items = set(switchlog_parents) | set(sop_parents)
+        all_production_items = (
+            family_pi_names | parent_production_items | {production_item_name}
         )
 
-        from trackerx_live.trackerx_live.utils.tracking_tag_util import get_tags_by_production_item
-        tags = get_tags_by_production_item(production_item_doc.name)
-        tag = tags[0].tag_number
+        # Latest quality status at current operation (if set) for the CURRENT PI
+        quality_status = None
+        if production_item_doc.current_operation:
+            quality_status = frappe.db.get_value(
+                "Item Scan Log",
+                {
+                    "production_item": production_item_doc.name,
+                    "operation": production_item_doc.current_operation,
+                    "log_status": ["!=", "Cancelled"],
+                },
+                "status",
+                order_by="logged_time desc, scan_time desc, creation desc"
+            )
+
+        # Prefer the input tag_number for response; if missing for some reason, fetch from doc
+        display_tag_number = tag_number or frappe.db.get_value("Tracking Tag", tag_id, "tag_number")
+
         item_status = {
-            "rfidTagNo": tag,
+            "rfidTagNo": display_tag_number,
             "itemNo": production_item_doc.production_item_number,
             "woNo": tracking_order_doc.reference_order_number,
             "ftyProdId": production_item_doc.name,
@@ -92,27 +143,80 @@ def tag_travel_history(tag_number):
             "unitComponentType": production_item_doc.type,
             "sizeAndWidth": production_item_doc.size,
             "productionUnitType": (
-                "Bundle" if production_item_doc.type == "Component" or production_item_doc.bundle_configuration else "Unit"
+                "Bundle"
+                if (production_item_doc.type == "Component" or production_item_doc.bundle_configuration)
+                else "Unit"
             )
         }
 
+        # Full travel history across this PI, its “family”, and its parents
         scan_logs = frappe.get_all(
             "Item Scan Log",
-            filters={"production_item": ("in", all_production_items)},
+            filters={"production_item": ("in", list(all_production_items))},
             fields=[
-                "name", "operation", "workstation", "physical_cell", "scanned_by",
-                "scan_time", "logged_time", "status", "remarks", "log_type", "log_status"
+                "name", "production_item", "operation", "workstation", "physical_cell",
+                "scanned_by", "scan_time", "logged_time", "status", "remarks",
+                "log_type", "log_status"
             ],
             order_by="logged_time asc, scan_time asc"
         )
+
+        # Group logs by PI for trimming rules
+        logs_by_pi = {}
+        for log in scan_logs:
+            logs_by_pi.setdefault(log.production_item, []).append(log)
+
+        skip_logs = set()
+
+        # --- Rule A: hide the last log of each "parent PI" (DUT / partial bundle parents) ---
+        for pi in parent_production_items:
+            if pi == production_item_name:
+                # Never trim the current PI
+                continue
+            if pi in logs_by_pi and logs_by_pi[pi]:
+                last_log = logs_by_pi[pi][-1]
+                skip_logs.add(last_log.name)
+
+        # --- Rule B: for this tag, any PI that previously held this tag is also a "parent" ---
+        # Get tag usage history in chronological order
+        tag_maps = frappe.get_all(
+            "Production Item Tag Map",
+            filters={"tracking_tag": tag_id},
+            fields=["production_item"],
+            order_by="creation asc"
+        )
+        tag_pi_order = [r.production_item for r in tag_maps]
+
+        # All but the last mapping are "previous owners" – hide *their* last log as well
+        for pi in tag_pi_order[:-1]:
+            if pi == production_item_name:
+                # current PI should never be trimmed here
+                continue
+            if pi in logs_by_pi and logs_by_pi[pi]:
+                last_log = logs_by_pi[pi][-1]
+                skip_logs.add(last_log.name)
+        # ------------------------------------------------------------------------------
 
         item_flow_data = []
         prev_cell = None
 
         for log in scan_logs:
-            user = frappe.db.get_value("User", log.scanned_by, ["first_name", "last_name"], as_dict=True) if log.scanned_by else {}
-            operation_doc = frappe.get_doc("Operation", log.operation) if log.operation else None
-            process_type = getattr(operation_doc, "custom_operation_type", None)
+            # Skip the final “handover/split” operation of parent bundles / previous tag owners
+            if log.name in skip_logs:
+                continue
+
+            user = {}
+            if log.scanned_by:
+                user = frappe.db.get_value(
+                    "User", log.scanned_by, ["first_name", "last_name"], as_dict=True
+                ) or {}
+
+            process_type = None
+            if log.operation:
+                try:
+                    process_type = frappe.db.get_value("Operation", log.operation, "custom_operation_type")
+                except Exception:
+                    process_type = None
 
             defects = frappe.get_all(
                 "Item Scan Log Defect",
@@ -152,11 +256,13 @@ def tag_travel_history(tag_number):
                 "processId": log.operation,
                 "process": log.operation,
                 "processType": process_type,
-                "rfid": tag_number,
+                "rfid": display_tag_number,  # always show the CURRENT tag number for the journey
                 "type": log.log_type,
                 "parentTagNo": None,
                 "productionUnitType": (
-                    "Bundle" if production_item_doc.type == "Component" or production_item_doc.bundle_configuration else "Unit"
+                    "Bundle"
+                    if (production_item_doc.type == "Component" or production_item_doc.bundle_configuration)
+                    else "Unit"
                 ),
                 "decoupledType": production_item_doc.unlinked_source,
                 "defects": defects or [],
@@ -182,16 +288,14 @@ def tag_travel_history(tag_number):
                 "metadata": metadata
             })
 
-        response = {
+        return {
             "status": "success",
             "data": {
                 "itemStatusResponseBean": item_status,
                 "itemFlowDataBeans": item_flow_data
             },
-            "message": f"Travel history for tag {tag_id}"
+            "message": _("Travel history for tag {0}").format(tag_id)
         }
-
-        return response
 
     except frappe.ValidationError as ve:
         frappe.log_error(frappe.get_traceback(), "Tag Travel History API Error")

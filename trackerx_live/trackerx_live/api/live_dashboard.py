@@ -1,22 +1,124 @@
 import frappe
-from datetime import datetime, timedelta
-from frappe.utils import now_datetime, today, get_datetime
 import math
-from frappe.utils import nowdate
+from datetime import datetime, timedelta
+from frappe.utils import now_datetime, today, get_datetime, nowdate
+
+from trackerx_live.trackerx_live.utils.sequence_of_operation import (
+    _outsourced_ops_for_ckp_with_fallback,
+)
+
+# ----- small helpers for WIP / route logic ----- #
+
+GOOD_WIP_STATUSES = {"Activated", "Counted", "Pass", "SP Pass", "Unlink Link"}
+
+
+def _norm(s):
+    return s.strip().lower() if isinstance(s, str) else None
+
+
+def _get_cell_ckp_and_ends(physical_cell: str):
+    """
+    Resolve the Cut Kit Plan (CKP) and configured first/last operation
+    for a given Physical Cell via child table:
+      `Physical Cell First and Last Operation` (child of Cut Kit Plan).
+    Returns: (ckp_name, first_operation, last_operation)
+    """
+    rows = frappe.get_all(
+        "Physical Cell First and Last Operation",
+        filters={"physical_cell": physical_cell},
+        fields=["parent", "first_operation", "last_operation"],
+        order_by="modified desc",
+        limit=1,
+    )
+    if not rows:
+        return None, None, None
+
+    row = rows[0]
+    return row.get("parent"), row.get("first_operation"), row.get("last_operation")
+
+
+def _get_inhouse_route_ops_for_cell(ckp_name: str, physical_cell: str):
+    """
+    Build an ordered list of in-house operations for this cell & CKP,
+    using Operation Map + Physical Cell Operation, ignoring outsourced ops.
+
+    - Take only operations mapped to this Physical Cell (Physical Cell Operation).
+    - Filter Operation Map rows of that CKP for those operations.
+    - Drop outsourced operations using _outsourced_ops_for_ckp_with_fallback.
+    - Return a de-duplicated list ordered by sequence_no.
+    """
+    if not ckp_name or not physical_cell:
+        return []
+
+    # Operations configured for this cell
+    cell_ops = frappe.get_all(
+        "Physical Cell Operation",
+        filters={"parent": physical_cell},
+        pluck="operation",
+    )
+    if not cell_ops:
+        return []
+
+    outsourced_norms = _outsourced_ops_for_ckp_with_fallback(ckp_name) or set()
+
+    opmap_rows = frappe.get_all(
+        "Operation Map",
+        filters={"parent": ckp_name, "operation": ["in", cell_ops]},
+        fields=["operation", "sequence_no"],
+        order_by="sequence_no asc",
+    )
+    if not opmap_rows:
+        return []
+
+    route_ops = []
+    seen_norms = set()
+    for r in opmap_rows:
+        op = r.get("operation")
+        if not op:
+            continue
+        n = _norm(op)
+        if not n:
+            continue
+        if n in outsourced_norms:
+            continue
+        if n in seen_norms:
+            continue
+        seen_norms.add(n)
+        route_ops.append(op)
+
+    return route_ops
+
+
+def _prev_inhouse_op_for_cell(ckp_name: str, physical_cell: str, operation: str):
+    """
+    Given a CKP + Physical Cell + current operation, return the previous
+    in-house operation in that cell's route (ignoring outsourced ops).
+    """
+    route_ops = _get_inhouse_route_ops_for_cell(ckp_name, physical_cell)
+    if not route_ops:
+        return None
+
+    target_norm = _norm(operation)
+    prev_op = None
+    for op in route_ops:
+        if _norm(op) == target_norm:
+            return prev_op
+        prev_op = op
+    return None
 
 
 @frappe.whitelist()
 def get_production_count(**kwargs):
     """
     API to get production count based on Item Scan Log
-    
+
     Parameters:
     - period: 'current_hour', 'last_one_hour', 'today' (default: 'today')
     - device_id: string or list of device IDs
     - workstation: string or list of workstations
     - operation: string or list of operations
     - physical_cell: string or list of physical cells
-    
+
     Returns:
     {
         "data": {
@@ -35,7 +137,7 @@ def get_production_count(**kwargs):
         workstation = kwargs.get('workstation')
         operation = kwargs.get('operation')
         physical_cell = kwargs.get('physical_cell')
-        
+
         # Build filters
         filters = build_filters(period, device_id, workstation, operation, physical_cell, status_filter='Pass')
 
@@ -44,18 +146,18 @@ def get_production_count(**kwargs):
             "device_id": device_id,
             "workstation": workstation,
             "operation": operation,
-            "physical_cell": physical_cell            
+            "physical_cell": physical_cell
         }
-        
+
         # Get production count
         output_count = get_output_count(filters)
-        
+
         # Calculate other targets (placeholder functions for future integration)
         ie_target = get_ie_target(inputs)
         full_ie_target = get_full_ie_target(inputs)
         plan_target = get_plan_target(inputs)
         output_color = get_output_color(output_count, ie_target, full_ie_target, plan_target)
-        
+
         return {
             "data": {
                 "output_count": output_count,
@@ -65,7 +167,7 @@ def get_production_count(**kwargs):
                 "color": output_color
             }
         }
-        
+
     except Exception as e:
         frappe.log_error(f"Error in get_production_count: {str(e)}")
         return {
@@ -85,104 +187,112 @@ def build_filters(period, device_id=None, workstation=None, operation=None, phys
     filters = {
         'log_status': 'Completed'
     }
-    
+
     # Add status filter if provided
     if status_filter:
         if isinstance(status_filter, list):
             filters['status'] = ['in', status_filter]
         else:
             filters['status'] = status_filter
-    
+
     # Add time-based filters
     time_filters = get_time_filters(period)
     filters.update(time_filters)
-    
+
     # Add optional filters
     if device_id:
         if isinstance(device_id, str):
             filters['device_id'] = device_id
         elif isinstance(device_id, list):
             filters['device_id'] = ['in', device_id]
-    
+
     if workstation:
         if isinstance(workstation, str):
             filters['workstation'] = workstation
         elif isinstance(workstation, list):
             filters['workstation'] = ['in', workstation]
-    
+
     if operation:
         if isinstance(operation, str):
             filters['operation'] = operation
         elif isinstance(operation, list):
             filters['operation'] = ['in', operation]
-    
+
     if physical_cell:
         if isinstance(physical_cell, str):
             filters['physical_cell'] = physical_cell
         elif isinstance(physical_cell, list):
             filters['physical_cell'] = ['in', physical_cell]
-    
+
     return filters
+
 
 def get_start_and_end_time(period):
     """Get time-based filters based on period"""
     current_time = now_datetime()
-    
+
     if period == 'current_hour':
-        # From current hour start to now
+        # Current hour only
         start_time = current_time.replace(minute=0, second=0, microsecond=0)
-        return start_time, current_time
-    
+        end_time = start_time + timedelta(hours=1)
+        if end_time > current_time:
+            end_time = current_time
+        return start_time, end_time
+
     elif period == 'last_one_hour':
-        # From now-1hour to now
-        end_time = current_time
+        # Last one hour from now
         start_time = current_time - timedelta(hours=1)
-        return start_time, end_time
-    
+        return start_time, current_time
+
     elif period == 'today':
-        # Today's data
-        start_time = get_datetime(today() + " 00:00:00")
-        end_time = get_datetime(today() + " 23:59:59")
+        # Today from midnight to end of day
+        start_time = current_time.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_time = start_time.replace(hour=23, minute=59, second=59, microsecond=999999)
         return start_time, end_time
-    
+
     else:
         # Default to today
-        start_time = get_datetime(today() + " 00:00:00")
-        end_time = get_datetime(today() + " 23:59:59")
+        start_time = current_time.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_time = start_time.replace(hour=23, minute=59, second=59, microsecond=999999)
         return start_time, end_time
 
 
 def get_time_filters(period):
-    """Get time-based filters based on period"""
+    """Get time-based filters compatible with Frappe ORM"""
     current_time = now_datetime()
-    
+
     if period == 'current_hour':
-        # From current hour start to now
+        # Only current hour (from hour start to hour end)
         start_time = current_time.replace(minute=0, second=0, microsecond=0)
-        return {
-            'logged_time': ['between', [start_time, current_time]]
-        }
-    
-    elif period == 'last_one_hour':
-        # From now-1hour to now
-        end_time = current_time
-        start_time = current_time - timedelta(hours=1)
+        end_time = start_time + timedelta(hours=1)
+        # If end_time is in future, cap it at current_time
+        if end_time > current_time:
+            end_time = current_time
         return {
             'logged_time': ['between', [start_time, end_time]]
         }
-    
-    elif period == 'today':
-        # Today's data
-        start_time = get_datetime(today() + " 00:00:00")
+
+    elif period == 'last_one_hour':
+        # Last complete hour from now
+        start_time = current_time - timedelta(hours=1)
         return {
-            'logged_time': ['>=', start_time]
+            'logged_time': ['between', [start_time, current_time]]
         }
-    
+
+    elif period == 'today':
+        # Today from midnight to 23:59:59
+        start_time = current_time.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_time = start_time.replace(hour=23, minute=59, second=59, microsecond=999999)
+        return {
+            'logged_time': ['between', [start_time, end_time]]
+        }
+
     else:
         # Default to today
-        start_time = get_datetime(today() + " 00:00:00")
+        start_time = current_time.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_time = start_time.replace(hour=23, minute=59, second=59, microsecond=999999)
         return {
-            'logged_time': ['>=', start_time]
+            'logged_time': ['between', [start_time, end_time]]
         }
 
 
@@ -195,24 +305,24 @@ def get_output_count(filters):
             filters=filters,
             fields=['production_item']
         )
-        
+
         if not scan_logs:
             return 0
-        
+
         # Get unique production items
-        production_items = list(set([log.production_item for log in scan_logs]))
-        
+        production_items = list({log.production_item for log in scan_logs if log.production_item})
+
         # Calculate total quantity
         total_quantity = 0
-        
+
         for item in production_items:
             # Get quantity from Production Item
             item_doc = frappe.get_doc('Production Item', item)
             quantity = item_doc.get('quantity', 1)  # Default to 1 if quantity field doesn't exist
             total_quantity += quantity
-        
+
         return total_quantity
-        
+
     except Exception as e:
         frappe.log_error(f"Error in get_output_count: {str(e)}")
         return 0
@@ -228,7 +338,6 @@ def get_ie_target(inputs):
     from trackerx_live.trackerx_live.services.target_service import LiveTargetService
     target_service = LiveTargetService()
     return math.ceil(target_service.get_total_target(inputs=inputs, from_date=start_time, to_date=end_time))
-
 
 
 def get_full_ie_target(inputs):
@@ -254,7 +363,7 @@ def get_output_color(output_count, ie_target, full_ie_target=None, plan_target=N
     """
     Placeholder function to determine output color
     To be implemented based on your business logic
-    
+
     Possible values: RED, YELLOW, GREEN, WHITE
     """
     # Default logic - can be customized later
@@ -263,7 +372,7 @@ def get_output_color(output_count, ie_target, full_ie_target=None, plan_target=N
     elif ie_target == 0:
         return "GREEN"
     else:
-        production_percentage = output_count*100/ie_target
+        production_percentage = output_count * 100 / ie_target
         threshold = get_threshold_percentage()
         if production_percentage >= 100:
             return "GREEN"
@@ -271,11 +380,11 @@ def get_output_color(output_count, ie_target, full_ie_target=None, plan_target=N
             return "YELLOW"
         else:
             return "RED"
-        
-    
-    
+
+
 def get_threshold_percentage():
     return 90
+
 
 # Alternative API endpoint for direct HTTP calls
 @frappe.whitelist(allow_guest=False, methods=['GET', 'POST'])
@@ -289,7 +398,7 @@ def production_count_api():
         kwargs = frappe.request.args
     else:
         kwargs = frappe.request.json or {}
-    
+
     return get_production_count(**kwargs)
 
 
@@ -297,14 +406,14 @@ def production_count_api():
 def validate_parameters(kwargs):
     """Validate and convert input parameters"""
     validated = {}
-    
+
     # Validate period
     valid_periods = ['current_hour', 'last_one_hour', 'today']
     period = kwargs.get('period', 'today')
     if period not in valid_periods:
         period = 'today'
     validated['period'] = period
-    
+
     # Convert string lists to actual lists for multi-value parameters
     multi_value_params = ['device_id', 'workstation', 'operation', 'physical_cell']
     for param in multi_value_params:
@@ -315,72 +424,56 @@ def validate_parameters(kwargs):
                 validated[param] = [v.strip() for v in value.split(',')]
             else:
                 validated[param] = value
-    
+
     return validated
 
 
 # Example usage function for testing
 def test_production_count():
     """Test function to demonstrate API usage"""
-    
+
     # Test 1: Get today's count for all
     result1 = get_production_count(period='today')
     print("Today's total count:", result1)
-    
+
     # Test 2: Get current hour count for specific workstation
     result2 = get_production_count(
         period='current_hour',
         workstation='WS001'
     )
     print("Current hour count for WS001:", result2)
-    
+
     # Test 3: Get last hour count for multiple operations
     result3 = get_production_count(
         period='last_one_hour',
         operation=['OP001', 'OP002']
     )
     print("Last hour count for multiple operations:", result3)
-    
+
     return [result1, result2, result3]
 
 
 @frappe.whitelist()
 def get_defective_unit_count(**kwargs):
-    """
-    API to get defective unit count based on Item Scan Log
-    
-    Parameters:
-    - period: 'current_hour', 'last_one_hour', 'today' (default: 'today')
-    - device_id: string or list of device IDs
-    - workstation: string or list of workstations
-    - operation: string or list of operations
-    - physical_cell: string or list of physical cells
-    
-    Returns count of Item Scan Log records with status = QC Rework, QC Reject, or QC Recut
-    """
     try:
-        # Get parameters
         period = kwargs.get('period', 'today')
         device_id = kwargs.get('device_id')
         workstation = kwargs.get('workstation')
         operation = kwargs.get('operation')
         physical_cell = kwargs.get('physical_cell')
-        
-        inputs = {
-            "period": period,
-            "device_id": device_id,
-            "workstation": workstation,
-            "operation": operation,
-            "physical_cell": physical_cell            
-        }
-        
-        # Build filters with defect statuses
-        defect_statuses = ['QC Rework', 'QC Reject', 'QC Recut']
+        inputs = {k: v for k, v in locals().items() if k in ['period', 'device_id', 'workstation', 'operation', 'physical_cell']}
+
+        defect_statuses = ['QC Rework', 'QC Rejected', 'QC Recut', 'SP Rework', 'SP Rejected', 'SP Recut']
         filters = build_filters(period, device_id, workstation, operation, physical_cell, status_filter=defect_statuses)
-        
-        # Get defective unit count (count of records, not sum of quantities)
         defective_count = frappe.db.count('Item Scan Log', filters)
-        limit = math.floor(get_defective_unit_limit(inputs))
+
+        # Safely get limit
+        try:
+            limit_val = get_defective_unit_limit(inputs)
+            limit = math.floor(limit_val) if limit_val is not None else 0
+        except Exception:
+            limit = 0
+
         return {
             "data": {
                 "defective_unit_count": defective_count,
@@ -388,7 +481,6 @@ def get_defective_unit_count(**kwargs):
                 "color": get_defective_unit_threshold(defective_count, limit)
             }
         }
-        
     except Exception as e:
         frappe.log_error(f"Error in get_defective_unit_count: {str(e)}")
         return {
@@ -400,12 +492,13 @@ def get_defective_unit_count(**kwargs):
             "error": str(e)
         }
 
+
 def get_defective_unit_limit(inputs):
     start_time, end_time = get_start_and_end_time(inputs["period"])
     from trackerx_live.trackerx_live.services.target_service import LiveTargetService
     target_service = LiveTargetService()
     return math.floor(target_service.get_defective_unit_limit(inputs=inputs, from_date=start_time, to_date=end_time)) or 0
-    
+
 
 def get_defects_limit(inputs):
     start_time, end_time = get_start_and_end_time(inputs["period"])
@@ -413,19 +506,20 @@ def get_defects_limit(inputs):
     target_service = LiveTargetService()
     return math.floor(target_service.get_defects_limit(inputs=inputs, from_date=start_time, to_date=end_time)) or 0
 
+
 def get_defective_unit_threshold(defective_count, limit):
     if limit == 0:
         return "GREEN"
 
-    threshold = get_threshold_percentage
+    threshold = get_threshold_percentage()
     defective_percentage = defective_count * 100 / limit
 
     if defective_percentage >= 100:
         return "RED"
-    
+
     elif defective_percentage >= threshold:
         return "YELLOW"
-    
+
     else:
         return "GREEN"
 
@@ -434,14 +528,14 @@ def get_defective_unit_threshold(defective_count, limit):
 def get_defects_count(**kwargs):
     """
     API to get total defects count based on child table entries
-    
+
     Parameters:
     - period: 'current_hour', 'last_one_hour', 'today' (default: 'today')
     - device_id: string or list of device IDs
     - workstation: string or list of workstations
     - operation: string or list of operations
     - physical_cell: string or list of physical cells
-    
+
     Returns count of defect entries in the child table
     """
     try:
@@ -457,19 +551,19 @@ def get_defects_count(**kwargs):
             "device_id": device_id,
             "workstation": workstation,
             "operation": operation,
-            "physical_cell": physical_cell            
+            "physical_cell": physical_cell
         }
-        
+
         # Build filters for Item Scan Log
         filters = build_filters(period, device_id, workstation, operation, physical_cell)
-        
+
         # Get Item Scan Log records that match the filters
         scan_logs = frappe.get_all(
             'Item Scan Log',
             filters=filters,
             fields=['name']
         )
-        
+
         if not scan_logs:
             return {
                 "data": {
@@ -478,7 +572,7 @@ def get_defects_count(**kwargs):
                     "color": "GREEN"
                 }
             }
-        
+
         # Get defect count from child table
         parent_names = [log.name for log in scan_logs]
         defects_count = frappe.db.count(
@@ -487,7 +581,7 @@ def get_defects_count(**kwargs):
         )
 
         limit = math.floor(get_defects_limit(inputs=inputs))
-        
+
         return {
             "data": {
                 "defects_count": defects_count,
@@ -495,7 +589,7 @@ def get_defects_count(**kwargs):
                 "color": get_defective_unit_threshold(defects_count, limit)
             }
         }
-        
+
     except Exception as e:
         frappe.log_error(f"Error in get_defects_count: {str(e)}")
         return {
@@ -512,13 +606,13 @@ def get_defects_count(**kwargs):
 def get_top_defects_last_hour(**kwargs):
     """
     API to get top defects in the last 1 hour
-    
+
     Parameters:
     - device_id: string or list of device IDs
     - workstation: string or list of workstations
     - operation: string or list of operations
     - physical_cell: string or list of physical cells
-    
+
     Returns list of defects ordered by frequency (most used first)
     """
     try:
@@ -527,27 +621,27 @@ def get_top_defects_last_hour(**kwargs):
         workstation = kwargs.get('workstation')
         operation = kwargs.get('operation')
         physical_cell = kwargs.get('physical_cell')
-        
+
         # Build filters for last 1 hour
         filters = build_filters('last_one_hour', device_id, workstation, operation, physical_cell)
-        
+
         # Get Item Scan Log records from last hour
         scan_logs = frappe.get_all(
             'Item Scan Log',
             filters=filters,
             fields=['name']
         )
-        
+
         if not scan_logs:
             return {
                 "data": {
                     "top_defects": []
                 }
             }
-        
+
         # Get defects from child table with frequency count
         parent_names = [log.name for log in scan_logs]
-        
+
         defects_data = frappe.db.sql("""
             SELECT 
                 defect,
@@ -562,13 +656,13 @@ def get_top_defects_last_hour(**kwargs):
             GROUP BY defect, defect_code, defect_description, defect_type, severity
             ORDER BY frequency DESC
         """, {'parent_names': parent_names}, as_dict=True)
-        
+
         return {
             "data": {
                 "top_defects": defects_data
             }
         }
-        
+
     except Exception as e:
         frappe.log_error(f"Error in get_top_defects_last_hour: {str(e)}")
         return {
@@ -578,10 +672,6 @@ def get_top_defects_last_hour(**kwargs):
             "error": str(e)
         }
 
-
-import frappe
-from frappe.utils import now_datetime, today, get_datetime
-from datetime import timedelta, datetime
 
 @frappe.whitelist()
 def get_output_line_graph(**kwargs):
@@ -615,7 +705,8 @@ def get_output_line_graph(**kwargs):
         filters = {'log_status': 'Completed', 'status': 'Pass'}
 
         # Optional filters
-        for field, val in {"device_id": device_id, "workstation": workstation, "operation": operation, "physical_cell": physical_cell}.items():
+        for field, val in {"device_id": device_id, "workstation": workstation, "operation": operation,
+                           "physical_cell": physical_cell}.items():
             if val:
                 if isinstance(val, list):
                     filters[field] = ["in", val]
@@ -630,11 +721,10 @@ def get_output_line_graph(**kwargs):
         # --- Get Physical Cell timings ---
         cell_start, cell_end = None, None
         if physical_cell:
-            
             cell_doc = frappe.get_doc("Physical Cell", physical_cell)
             start_time_obj = get_time(cell_doc.start_time)
             end_time_obj = get_time(cell_doc.end_time)
-            
+
             cell_start = datetime.combine(today_start.date(), start_time_obj)
             cell_end = datetime.combine(today_start.date(), end_time_obj)
             # Handle cross-midnight scenario
@@ -664,7 +754,7 @@ def get_output_line_graph(**kwargs):
             scan_logs = frappe.get_all('Item Scan Log', filters=hour_filters, fields=['production_item'])
             hour_count = 0
             if scan_logs:
-                production_items = list(set([log.production_item for log in scan_logs]))
+                production_items = list({log.production_item for log in scan_logs if log.production_item})
                 for item in production_items:
                     try:
                         item_doc = frappe.get_doc('Production Item', item)
@@ -689,7 +779,7 @@ def get_output_line_graph(**kwargs):
             if include_hour:
                 hourly_data.append({
                     "hour": f"{hour:02d}:00",
-                    "hour_label": f"{hour:02d}:00-{(hour+1)%24:02d}:00",
+                    "hour_label": f"{hour:02d}:00-{(hour + 1) % 24:02d}:00",
                     "output_count": hour_count,
                     "target": target_value
                 })
@@ -722,7 +812,7 @@ def defective_unit_count_api():
         kwargs = frappe.request.args
     else:
         kwargs = frappe.request.json or {}
-    
+
     return get_defective_unit_count(**kwargs)
 
 
@@ -733,7 +823,7 @@ def defects_count_api():
         kwargs = frappe.request.args
     else:
         kwargs = frappe.request.json or {}
-    
+
     return get_defects_count(**kwargs)
 
 
@@ -744,7 +834,7 @@ def top_defects_api():
         kwargs = frappe.request.args
     else:
         kwargs = frappe.request.json or {}
-    
+
     return get_top_defects_last_hour(**kwargs)
 
 
@@ -755,19 +845,17 @@ def output_line_graph_api():
         kwargs = frappe.request.args
     else:
         kwargs = frappe.request.json or {}
-    
-    return get_output_line_graph(**kwargs)
 
+    return get_output_line_graph(**kwargs)
 
 
 @frappe.whitelist()
 def tv_dashboards_display_time():
-
-    timings={
-        "hourly_output_display_time" : frappe.db.get_single_value("TrackerX Live Settings", "hourly_output_display_time") or 0,
-        "top_5_defects_display_time" : frappe.db.get_single_value("TrackerX Live Settings", "top_5_defects_display_time") or 0,
-        "efficiency_screen_display_time" : frappe.db.get_single_value("TrackerX Live Settings", "efficiency_screen_display_time") or 0,
-        "capacity_screen_display_time" : frappe.db.get_single_value("TrackerX Live Settings", "capacity_screen_display_time") or 0,
+    timings = {
+        "hourly_output_display_time": frappe.db.get_single_value("TrackerX Live Settings", "hourly_output_display_time") or 0,
+        "top_5_defects_display_time": frappe.db.get_single_value("TrackerX Live Settings", "top_5_defects_display_time") or 0,
+        "efficiency_screen_display_time": frappe.db.get_single_value("TrackerX Live Settings", "efficiency_screen_display_time") or 0,
+        "capacity_screen_display_time": frappe.db.get_single_value("TrackerX Live Settings", "capacity_screen_display_time") or 0,
     }
     return {
         "status": "success",
@@ -777,7 +865,6 @@ def tv_dashboards_display_time():
 
 @frappe.whitelist()
 def get_rft_wip_style_operators_count(**kwargs):
-
     period = kwargs.get('period', 'today')
     device_id = kwargs.get('device_id')
     workstation = kwargs.get('workstation')
@@ -785,7 +872,7 @@ def get_rft_wip_style_operators_count(**kwargs):
     physical_cell = kwargs.get('physical_cell')
 
     running_fg = get_running_style(workstation, operation, physical_cell)
-     
+
     return {
         "status": "success",
         "data": {
@@ -797,19 +884,235 @@ def get_rft_wip_style_operators_count(**kwargs):
         }
     }
 
-def get_rft(workstation, operation, physical_cell):
-    return 90
+
+def get_rft(workstation=None, operation=None, physical_cell=None):
+    """
+    Calculate Right First Time (RFT) percentage for given filters.
+
+    RFT % = (First-Time Good Pieces / Total Produced Pieces) * 100
+
+    - We consider per-piece logic (per Production Item), not per-scan.
+    - For each Production Item, we look at all COMPLETED logs for today
+      where status IN (Pass + defect statuses).
+    - If the **first** such status for that PI is 'Pass' => counted as
+      First-Time Good.
+    - Defect statuses:
+        'QC Rework', 'QC Rejected', 'QC Recut',
+        'SP Rework', 'SP Rejected', 'SP Recut'
+    - DUT ON/OFF is naturally handled:
+        • DUT OFF: bundle with earlier defects before Pass => fails FTR.
+        • DUT ON: child PIs carry defect statuses; they will count in
+          denominator but not as FTR.
+    """
+
+    # Time filter: today
+    current_time = now_datetime()
+    start_time = current_time.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_time = current_time.replace(hour=23, minute=59, second=59, microsecond=999999)
+
+    # Base filters
+    base_filters = {
+        "logged_time": ["between", [start_time, end_time]],
+        "log_status": "Completed",
+    }
+    if workstation:
+        base_filters["workstation"] = workstation
+    if operation:
+        base_filters["operation"] = operation
+    if physical_cell:
+        base_filters["physical_cell"] = physical_cell
+
+    defect_statuses = ['QC Rework', 'QC Rejected', 'QC Recut', 'SP Rework', 'SP Rejected', 'SP Recut']
+    all_statuses = ['Pass'] + defect_statuses
+
+    try:
+        rows = frappe.get_all(
+            "Item Scan Log",
+            filters={**base_filters, "status": ["in", all_statuses]},
+            fields=["production_item", "status", "logged_time", "creation"],
+            order_by="production_item asc, logged_time asc, creation asc",
+            limit=100000,
+        )
+    except Exception:
+        return 0.0
+
+    if not rows:
+        return 0.0
+
+    total_items = set()
+    first_time_good = 0
+
+    current_pi = None
+    current_pi_first_status = None
+
+    for r in rows:
+        pi = r.get("production_item")
+        if not pi:
+            continue
+
+        total_items.add(pi)
+
+        if pi != current_pi:
+            # new PI encountered
+            # evaluate previous PI
+            if current_pi is not None and current_pi_first_status == "Pass":
+                first_time_good += 1
+
+            current_pi = pi
+            current_pi_first_status = r.get("status")
+
+    # check last PI
+    if current_pi is not None and current_pi_first_status == "Pass":
+        first_time_good += 1
+
+    denom = len(total_items)
+    if denom == 0:
+        return 0.0
+
+    return round((first_time_good / denom) * 100, 2)
+
 
 def get_wip(workstation, operation, physical_cell):
-    return 1
+    """
+    Operation WIP for this cell (optionally sliced by workstation).
+
+    Definition:
+      WIP(op) = pieces that:
+        - have a COMPLETED log at the previous in-house operation
+          with status in GOOD_WIP_STATUSES; AND
+        - do NOT have ANY completed log at this operation yet
+          (even if that log is a defect status).
+
+    Notes:
+      - Previous operation is derived from CKP + Operation Map + Physical Cell Operation,
+        ignoring outsourced operations.
+      - physical_cell is mandatory; workstation is optional and only used to
+        filter "current operation" logs (previous op is aggregated across all WS in the cell).
+    """
+    if not operation or not physical_cell:
+        return 0
+
+    # Resolve CKP for this cell
+    ckp_name, _, _ = _get_cell_ckp_and_ends(physical_cell)
+    if not ckp_name:
+        return 0
+
+    # Previous in-house operation for this cell
+    prev_op = _prev_inhouse_op_for_cell(ckp_name, physical_cell, operation)
+    if not prev_op:
+        # No previous in-house op => nothing to be "in WIP" for this op
+        return 0
+
+    # 1) All items that have "good" completed logs at the previous op
+    prev_filters = {
+        "physical_cell": physical_cell,
+        "operation": prev_op,
+        "log_status": "Completed",
+        "status": ["in", list(GOOD_WIP_STATUSES)],
+    }
+    prev_rows = frappe.get_all(
+        "Item Scan Log",
+        filters=prev_filters,
+        fields=["production_item"],
+        distinct=True,
+    )
+    prev_items = {r.get("production_item") for r in prev_rows if r.get("production_item")}
+    if not prev_items:
+        return 0
+
+    # 2) Items that already have ANY completed log at the current op
+    curr_filters = {
+        "physical_cell": physical_cell,
+        "operation": operation,
+        "log_status": "Completed",
+        "production_item": ["in", list(prev_items)],
+    }
+    # If WIP per workstation is desired, only current-op logs are sliced by WS
+    if workstation:
+        curr_filters["workstation"] = workstation
+
+    curr_rows = frappe.get_all(
+        "Item Scan Log",
+        filters=curr_filters,
+        fields=["production_item"],
+        distinct=True,
+    )
+    curr_items = {r.get("production_item") for r in curr_rows if r.get("production_item")}
+
+    # 3) WIP = good at previous op, not yet scanned (in any status) at current op
+    wip_items = prev_items - curr_items
+    return len(wip_items)
 
 
 def get_cell_wip(workstation, operation, physical_cell):
-    return 1
+    """
+    Cell WIP (queue inside the whole cell).
+
+    Definition:
+      - Use Physical Cell's FIRST and LAST operations (per CKP) to define the cell window.
+      - Cell WIP = pieces that:
+          • have a COMPLETED log at the FIRST in-house operation
+            with status in GOOD_WIP_STATUSES; AND
+          • do NOT have ANY completed log at the LAST in-house operation yet.
+
+    - Outsourced operations are ignored:
+      if first/last ops configured for the cell are outsourced, we fall back
+      to the first / last *in-house* operations in that cell's route.
+    """
+    if not physical_cell:
+        return 0
+
+    ckp_name, first_op, last_op = _get_cell_ckp_and_ends(physical_cell)
+    if not ckp_name:
+        return 0
+
+    outsourced_norms = _outsourced_ops_for_ckp_with_fallback(ckp_name) or set()
+
+    # If configured ends missing or outsourced, fall back to first/last in-house ops
+    if not first_op or not last_op or _norm(first_op) in outsourced_norms or _norm(last_op) in outsourced_norms:
+        route_ops = _get_inhouse_route_ops_for_cell(ckp_name, physical_cell)
+        if len(route_ops) < 2:
+            return 0
+        first_op, last_op = route_ops[0], route_ops[-1]
+
+    # 1) Items that "entered" the cell = good completed at FIRST op
+    first_filters = {
+        "physical_cell": physical_cell,
+        "operation": first_op,
+        "log_status": "Completed",
+        "status": ["in", list(GOOD_WIP_STATUSES)],
+    }
+    first_rows = frappe.get_all(
+        "Item Scan Log",
+        filters=first_filters,
+        fields=["production_item"],
+        distinct=True,
+    )
+    entered_items = {r.get("production_item") for r in first_rows if r.get("production_item")}
+    if not entered_items:
+        return 0
+
+    # 2) Items that have already "exited" the cell = completed at LAST op
+    last_filters = {
+        "physical_cell": physical_cell,
+        "operation": last_op,
+        "log_status": "Completed",
+        "production_item": ["in", list(entered_items)],
+    }
+    last_rows = frappe.get_all(
+        "Item Scan Log",
+        filters=last_filters,
+        fields=["production_item"],
+        distinct=True,
+    )
+    finished_items = {r.get("production_item") for r in last_rows if r.get("production_item")}
+
+    # 3) Cell WIP = items that have entered but not yet finished
+    wip_items = entered_items - finished_items
+    return len(wip_items)
 
 
 def get_running_style(workstation, operation, physical_cell):
-
     result = frappe.db.sql("""
             SELECT 
                 itm.item_name as style,
@@ -822,7 +1125,7 @@ def get_running_style(workstation, operation, physical_cell):
             AND DATE(sl.creation) = CURDATE()
             ORDER BY sl.creation DESC LIMIT 1
         """, {'physical_cell': physical_cell}, as_dict=True)
-    
+
     if not result:
         result = frappe.db.sql("""
             SELECT 
@@ -836,60 +1139,48 @@ def get_running_style(workstation, operation, physical_cell):
             AND DATE(sl.creation) >= DATE_SUB(CURDATE(), INTERVAL 1 MONTH)
             ORDER BY sl.creation DESC LIMIT 1
         """, {'physical_cell': physical_cell}, as_dict=True)
-    
+
     if not result:
         return None
     return result[0]
-    
+
 
 def get_operator_count(workstation=None, operation=None, physical_cell=None):
-    """
-    Get today's operator count for a given physical cell.
-    If no attendance is found, fallback to Physical Cell operator_count.
-    Returns:
-        {
-            "count": <int>,
-            "type": "plan" or ""
-        }
-    """
-
     if not physical_cell:
         frappe.throw("Physical Cell is required")
 
-    # Get today's date (without time)
-    today = nowdate()
+    today_val = nowdate()
+    current_hour = now_datetime().hour  # timezone-aware
 
-    # --- Step 1: Get attendance count for today from Operator Attendance ---
-    attendance_query = """
-        SELECT COALESCE(SUM(value), 0) AS total_count
+    results = frappe.db.sql("""
+        SELECT value, hour
         FROM `tabOperator Attendance`
-        WHERE physical_cell = %s
-          AND DATE(hour) = %s
-    """
-    result = frappe.db.sql(attendance_query, (physical_cell, today), as_dict=True)
-    attendance_count = result[0].total_count if result else 0
+        WHERE physical_cell = %s AND DATE(hour) = %s
+        ORDER BY hour ASC
+    """, (physical_cell, today_val), as_dict=True)
 
-    # --- Step 2: If attendance exists, return it ---
-    if attendance_count > 0:
-        return {
-            "count": attendance_count,
-            "type": ""
-        }
+    if not results:
+        fallback = frappe.db.sql(
+            "SELECT operator_count FROM `tabPhysical Cell` WHERE name = %s",
+            (physical_cell,),
+            as_dict=True,
+        )
+        fallback_count = fallback[0].operator_count if fallback else 0
+        return {"count": fallback_count, "type": "plan"}
 
-    # --- Step 3: Fallback to default operator count from Physical Cell ---
-    fallback_query = """
-        SELECT operator_count
-        FROM `tabPhysical Cell`
-        WHERE name = %s
-    """
-    fallback = frappe.db.sql(fallback_query, (physical_cell,), as_dict=True)
-    fallback_count = fallback[0].operator_count if fallback else 0
+    filtered_results = [r for r in results if r.hour.hour <= current_hour]
 
-    return {
-        "count": fallback_count,
-        "type": "plan"
-    }
+    if not filtered_results:
+        fallback = frappe.db.sql(
+            "SELECT operator_count FROM `tabPhysical Cell` WHERE name = %s",
+            (physical_cell,),
+            as_dict=True,
+        )
+        fallback_count = fallback[0].operator_count if fallback else 0
+        return {"count": fallback_count, "type": "plan"}
 
+    avg_count = round(sum(r.value for r in filtered_results) / len(filtered_results))
+    return {"count": avg_count, "type": ""}
 
 
 '''
@@ -923,9 +1214,12 @@ def get_efficiency_count(**kwargs):
         "from_time": [">=", start_time],
         "to_time": ["<=", end_time]
     }
-    if physical_cell: filters["physical_cell"] = physical_cell
-    if operation: filters["operation"] = operation
-    if workstation: filters["workstation"] = workstation
+    if physical_cell:
+        filters["physical_cell"] = physical_cell
+    if operation:
+        filters["operation"] = operation
+    if workstation:
+        filters["workstation"] = workstation
 
     total_produced_minutes, total_available_minutes, total_target_minutes = frappe.db.get_value(
         "Hourly Target",
@@ -1009,7 +1303,7 @@ def get_efficiency_line_graph(**kwargs):
         available = row.available_minutes or 0
         produced = row.produced_minutes or 0
         target = row.target_minutes or 0
-        
+
         output_eff = round((produced / available) * 100, 2) if available else 0
         target_eff = round((target / available) * 100, 2) if available else 0
 
