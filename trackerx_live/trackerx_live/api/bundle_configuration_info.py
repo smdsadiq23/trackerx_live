@@ -6,6 +6,7 @@ from frappe.exceptions import ValidationError
 # Function for activating component_bundle_configurations
 def activate_component_bundle_configuration(tracking_order, component_id):
     tracking_order_doc = frappe.get_doc("Tracking Order", tracking_order)
+    production_item_type = "Component" if len(tracking_order_doc.tracking_components) > 1 else "Unit"
 
     for row in tracking_order_doc.bundle_configurations:
         # Always ensure parent rows have source="Configuration"
@@ -43,6 +44,7 @@ def activate_component_bundle_configuration(tracking_order, component_id):
                 "parent_bundle_configuration": row.name,
                 "source": "Activation",
                 "activation_status": "Ready",
+                "type": production_item_type,
                 "work_order": row.work_order,
                 "sales_order": row.sales_order,
                 "shade": row.shade
