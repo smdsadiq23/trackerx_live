@@ -75,7 +75,10 @@ def calculate_cell_target(cell_name: str, minute_from, minute_to, hours_from, ho
         cell = frappe.get_cached_doc("Physical Cell", cell_name)
         now_time = minute_from.time()
 
-        minutes = (minute_to - hours_from).total_seconds() / 60
+        elapsed_minutes = minute_from.minute + 1
+        if minute_from.minute == 59:
+            elapsed_minutes = 60
+        minutes = float(elapsed_minutes)
 
         # check breaks
         for br in (cell.get("cell_breaks") or []):
