@@ -891,18 +891,10 @@ def get_rft(workstation=None, operation=None, physical_cell=None):
 
     RFT % = (First-Time Good Pieces / Total Produced Pieces) * 100
 
-    - We consider per-piece logic (per Production Item), not per-scan.
-    - For each Production Item, we look at all COMPLETED logs for today
-      where status IN (Pass + defect statuses).
-    - If the **first** such status for that PI is 'Pass' => counted as
-      First-Time Good.
-    - Defect statuses:
-        'QC Rework', 'QC Rejected', 'QC Recut',
-        'SP Rework', 'SP Rejected', 'SP Recut'
-    - DUT ON/OFF is naturally handled:
-        • DUT OFF: bundle with earlier defects before Pass => fails FTR.
-        • DUT ON: child PIs carry defect statuses; they will count in
-          denominator but not as FTR.
+    - First-Time Good Pieces: sum of Production Item.quantity for items whose
+      *first* COMPLETED log today (with status in Pass + defect statuses)
+      is 'Pass'.
+    - Total Produced Pieces: sum of Production Item.quantity for all such items.
     """
 
     # Time filter: today
@@ -910,7 +902,7 @@ def get_rft(workstation=None, operation=None, physical_cell=None):
     start_time = current_time.replace(hour=0, minute=0, second=0, microsecond=0)
     end_time = current_time.replace(hour=23, minute=59, second=59, microsecond=999999)
 
-    # Base filters
+    # Base filters on Item Scan Log
     base_filters = {
         "logged_time": ["between", [start_time, end_time]],
         "log_status": "Completed",
@@ -922,10 +914,14 @@ def get_rft(workstation=None, operation=None, physical_cell=None):
     if physical_cell:
         base_filters["physical_cell"] = physical_cell
 
-    defect_statuses = ['QC Rework', 'QC Rejected', 'QC Recut', 'SP Rework', 'SP Rejected', 'SP Recut']
-    all_statuses = ['Pass'] + defect_statuses
+    defect_statuses = [
+        "QC Rework", "QC Rejected", "QC Recut",
+        "SP Rework", "SP Rejected", "SP Recut",
+    ]
+    all_statuses = ["Pass"] + defect_statuses
 
     try:
+        # Sorted so the first row per production_item is the earliest status today
         rows = frappe.get_all(
             "Item Scan Log",
             filters={**base_filters, "status": ["in", all_statuses]},
@@ -939,74 +935,109 @@ def get_rft(workstation=None, operation=None, physical_cell=None):
     if not rows:
         return 0.0
 
-    total_items = set()
-    first_time_good = 0
-
-    current_pi = None
-    current_pi_first_status = None
-
+    # Map: production_item -> first status seen today
+    first_status_by_pi = {}
     for r in rows:
         pi = r.get("production_item")
         if not pi:
             continue
+        if pi not in first_status_by_pi:
+            first_status_by_pi[pi] = r.get("status")
 
-        total_items.add(pi)
-
-        if pi != current_pi:
-            # new PI encountered
-            # evaluate previous PI
-            if current_pi is not None and current_pi_first_status == "Pass":
-                first_time_good += 1
-
-            current_pi = pi
-            current_pi_first_status = r.get("status")
-
-    # check last PI
-    if current_pi is not None and current_pi_first_status == "Pass":
-        first_time_good += 1
-
-    denom = len(total_items)
-    if denom == 0:
+    if not first_status_by_pi:
         return 0.0
 
-    return round((first_time_good / denom) * 100, 2)
+    # Fetch quantities for all involved Production Items in one query
+    pi_names = list(first_status_by_pi.keys())
+    qty_map = {}
+    for pi_row in frappe.get_all(
+        "Production Item",
+        filters={"name": ["in", pi_names]},
+        fields=["name", "quantity"]
+    ):
+        # default to 1 if quantity is null/0
+        qty_map[pi_row.name] = pi_row.quantity or 1
+
+    total_qty = 0
+    good_qty = 0
+
+    for pi, first_status in first_status_by_pi.items():
+        qty = qty_map.get(pi, 1) or 1  # safety fallback = 1
+        total_qty += qty
+        if first_status == "Pass":
+            good_qty += qty
+
+    if total_qty == 0:
+        return 0.0
+
+    return round((good_qty / total_qty) * 100, 2)
 
 
 def get_wip(workstation, operation, physical_cell):
     """
-    Operation WIP for this cell (optionally sliced by workstation).
+    Operation WIP (inter-cell aware).
 
-    Definition:
-      WIP(op) = pieces that:
-        - have a COMPLETED log at the previous in-house operation
-          with status in GOOD_WIP_STATUSES; AND
-        - do NOT have ANY completed log at this operation yet
-          (even if that log is a defect status).
+    For a given operation:
+
+      WIP(op) = number of Production Items that:
+        1) Have at least one COMPLETED log at ANY non-outsourced
+           previous operation in the Operation Map
+           with status in GOOD_WIP_STATUSES; AND
+        2) Do NOT have ANY COMPLETED log at this operation yet
+           (even if that log is a defect status).
 
     Notes:
-      - Previous operation is derived from CKP + Operation Map + Physical Cell Operation,
-        ignoring outsourced operations.
-      - physical_cell is mandatory; workstation is optional and only used to
-        filter "current operation" logs (previous op is aggregated across all WS in the cell).
+      - Previous operations are derived purely from Operation Map
+        (parent = CKP), ignoring outsourced operations defined in
+        'Cut Kit Operations' (production_type = 'Outsourced').
+      - physical_cell is ignored here on purpose so that WIP works
+        across cells (e.g., cutting → sewing).
+      - If `workstation` is provided, we only look at current-op
+        scans done at that workstation; previous-op scans are
+        aggregated across all workstations.
     """
-    if not operation or not physical_cell:
+    import frappe
+
+    if not operation:
         return 0
 
-    # Resolve CKP for this cell
-    ckp_name, _, _ = _get_cell_ckp_and_ends(physical_cell)
-    if not ckp_name:
+    # 1) Find previous in-house operations from Operation Map (global, not per cell)
+    opmap_rows = frappe.get_all(
+        "Operation Map",
+        filters={"next_operation": operation},
+        fields=["operation", "parent"],
+    )
+    if not opmap_rows:
         return 0
 
-    # Previous in-house operation for this cell
-    prev_op = _prev_inhouse_op_for_cell(ckp_name, physical_cell, operation)
-    if not prev_op:
-        # No previous in-house op => nothing to be "in WIP" for this op
+    prev_ops = set()
+    for r in opmap_rows:
+        prev_op = r.get("operation")
+        ckp_name = r.get("parent")
+        if not prev_op:
+            continue
+
+        # Check if this prev_op is marked as Outsourced in CKP
+        is_outsourced = frappe.db.exists(
+            "Cut Kit Operations",
+            {
+                "parent": ckp_name,
+                "operation": prev_op,
+                "production_type": "Outsourced",
+            },
+        )
+        if is_outsourced:
+            continue
+
+        prev_ops.add(prev_op)
+
+    if not prev_ops:
+        # No in-house previous operation for this op
         return 0
 
-    # 1) All items that have "good" completed logs at the previous op
+    # 2) All items that have "good" completed logs at *any* previous op
     prev_filters = {
-        "physical_cell": physical_cell,
-        "operation": prev_op,
+        "operation": ["in", list(prev_ops)],
         "log_status": "Completed",
         "status": ["in", list(GOOD_WIP_STATUSES)],
     }
@@ -1020,14 +1051,14 @@ def get_wip(workstation, operation, physical_cell):
     if not prev_items:
         return 0
 
-    # 2) Items that already have ANY completed log at the current op
+    # 3) Items that already have ANY completed log at the current op
+    #    (any status, including defects → not WIP)
     curr_filters = {
-        "physical_cell": physical_cell,
         "operation": operation,
         "log_status": "Completed",
         "production_item": ["in", list(prev_items)],
     }
-    # If WIP per workstation is desired, only current-op logs are sliced by WS
+    # Optional slice by current workstation
     if workstation:
         curr_filters["workstation"] = workstation
 
@@ -1039,7 +1070,7 @@ def get_wip(workstation, operation, physical_cell):
     )
     curr_items = {r.get("production_item") for r in curr_rows if r.get("production_item")}
 
-    # 3) WIP = good at previous op, not yet scanned (in any status) at current op
+    # 4) WIP = good at previous op, not yet scanned at current op
     wip_items = prev_items - curr_items
     return len(wip_items)
 

@@ -10,6 +10,9 @@ import logging
 logger = frappe.logger("target_scheduler")
 logger.setLevel(logging.INFO)
 
+# WIP helpers
+from trackerx_live.trackerx_live.api.live_dashboard import get_wip, get_cell_wip
+
 
 # prefer frappe.enqueue for background tasks rather than raw threading
 # scheduler entrypoint (cron in hooks.py should call this)
@@ -72,7 +75,10 @@ def calculate_cell_target(cell_name: str, minute_from, minute_to, hours_from, ho
         cell = frappe.get_cached_doc("Physical Cell", cell_name)
         now_time = minute_from.time()
 
-        minutes = (minute_to - hours_from).total_seconds() / 60
+        elapsed_minutes = minute_from.minute + 1
+        if minute_from.minute == 59:
+            elapsed_minutes = 60
+        minutes = float(elapsed_minutes)
 
         # check breaks
         for br in (cell.get("cell_breaks") or []):
@@ -181,6 +187,37 @@ def calculate_cell_target(cell_name: str, minute_from, minute_to, hours_from, ho
                 op_doc.get("custom_allowed_defects_limit") or 0
             )
 
+            # --- WIP snapshot for this operation & cell (per hour) ---
+            try:
+                op_wip = flt(
+                    get_wip(
+                        workstation=None,
+                        operation=operation,
+                        physical_cell=cell_name,
+                    )
+                    or 0
+                )
+            except Exception:
+                frappe.logger("target_scheduler").error(
+                    f"get_wip failed for cell {cell_name}, operation {operation}: {traceback.format_exc()}"
+                )
+                op_wip = 0.0
+
+            try:
+                cell_wip = flt(
+                    get_cell_wip(
+                        workstation=None,
+                        operation=None,
+                        physical_cell=cell_name,
+                    )
+                    or 0
+                )
+            except Exception:
+                frappe.logger("target_scheduler").error(
+                    f"get_cell_wip failed for cell {cell_name}: {traceback.format_exc()}"
+                )
+                cell_wip = 0.0
+
             for ws in ws_list:
                 # build SQL conditionally
                 if ws:
@@ -244,9 +281,12 @@ def calculate_cell_target(cell_name: str, minute_from, minute_to, hours_from, ho
                         [
                             "name",
                             "target",
+                            "output",
                             "defective_unit_limit",
                             "defects_limit",
                             "cell_sam_per_minutes",
+                            "operation_wip_qty",
+                            "cell_wip_qty",
                         ],
                     )
 
@@ -254,15 +294,21 @@ def calculate_cell_target(cell_name: str, minute_from, minute_to, hours_from, ho
                         (
                             name,
                             prev_target,
+                            prev_output,
                             prev_def_unit,
                             prev_defects,
                             prev_cell_sam_per_minutes,
+                            _prev_op_wip,
+                            _prev_cell_wip,
                         ) = (
                             existing[0],
                             flt(existing[1] or 0),
                             flt(existing[2] or 0),
                             flt(existing[3] or 0),
                             flt(existing[4] or 0),
+                            flt(existing[5] or 0),
+                            flt(existing[6] or 0),
+                            flt(existing[7] or 0),
                         )
                         new_cell_sam_per_minutes = (
                             (prev_cell_sam_per_minutes * (minutes - 1)) + cell_sam
@@ -271,25 +317,20 @@ def calculate_cell_target(cell_name: str, minute_from, minute_to, hours_from, ho
                         produced_minutes = produced_qty * new_cell_sam_per_minutes
                         available_minutes = attendance_count * minutes
                         target_minutes = per_ws_target * new_cell_sam_per_minutes
-                        # update atomically using ORM
-                        frappe.db.sql(
-                            """UPDATE `tabHourly Target`
-                                         SET `target` = %s, `defective_unit_limit` = %s, `defects_limit` = %s,
-                                            `cell_sam_per_minutes` = %s, `working_time_in_mins` = %s,
-                                            `produced_minutes` = %s, `available_minutes` = %s, `target_minutes` = %s
-                                         WHERE name = %s""",
-                            (
-                                prev_target + per_ws_target,
-                                prev_def_unit + defective_unit_limit,
-                                prev_defects + defects_limit,
-                                new_cell_sam_per_minutes,
-                                minutes,
-                                produced_minutes,
-                                available_minutes,
-                                target_minutes,
-                                name,
-                            ),
-                        )
+                       
+                        frappe.db.set_value("Hourly Target", name, {
+                            "target": prev_target + per_ws_target,
+                            "output": prev_output + produced_qty,
+                            "defective_unit_limit": prev_def_unit + defective_unit_limit,
+                            "defects_limit": prev_defects + defects_limit,
+                            "cell_sam_per_minutes": new_cell_sam_per_minutes,
+                            "working_time_in_mins": minutes,
+                            "produced_minutes": produced_minutes,
+                            "available_minutes": available_minutes,
+                            "target_minutes": target_minutes,
+                            "operation_wip_qty": op_wip,
+                            "cell_wip_qty": cell_wip,
+                        })
                     else:
                         new_record = frappe.new_doc("Hourly Target")
                         new_record.physical_cell = cell_name
@@ -318,6 +359,9 @@ def calculate_cell_target(cell_name: str, minute_from, minute_to, hours_from, ho
                         new_record.target_minutes = (
                             new_record.target * new_record.cell_sam_per_minutes
                         )
+                        # WIP snapshots
+                        new_record.operation_wip_qty = op_wip
+                        new_record.cell_wip_qty = cell_wip
                         new_record.insert(ignore_permissions=True)
 
                     # commit after each cell's work to persist changes
