@@ -68,7 +68,7 @@
    "fieldname": "status",
    "fieldtype": "Select",
    "label": "Status",
-   "options": "Activated\nIn Production\nCompleted\nSwitched\nRejected\nUnlink Link Scrap",
+   "options": "Activated\nIn Production\nCompleted\nSwitched\nRejected\nUnlink Link Scrap\nCOE Unlinked",
    "reqd": 1
   },
   {
@@ -136,7 +136,7 @@
    "fieldname": "unlinked_source",
    "fieldtype": "Select",
    "label": "Unlinked Source",
-   "options": "Final Process\nEOL\nUnlink Link\nPartial Bundle Flow\nSP Rejected\nSP Recut"
+   "options": "Final Process\nEOL\nUnlink Link\nPartial Bundle Flow\nSP Rejected\nSP Recut\nCOE Unlink"
   },
   {
    "fieldname": "physical_cell",
@@ -160,7 +160,7 @@
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "links": [],
- "modified": "2025-11-29 20:16:09.831761",
+ "modified": "2025-12-04 21:57:46.264924",
  "modified_by": "Administrator",
  "module": "TrackerX Live",
  "name": "Production Item",
