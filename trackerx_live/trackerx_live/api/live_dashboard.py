@@ -1146,7 +1146,7 @@ def get_cell_wip(workstation, operation, physical_cell):
 def get_running_style(workstation, operation, physical_cell):
     result = frappe.db.sql("""
             SELECT 
-                itm.item_name as style,
+                itm.custom_style_master as style,
                 itm.name as item
             FROM `tabItem Scan Log` sl
             INNER JOIN `tabProduction Item` pi on pi.name = sl.production_item
@@ -1160,7 +1160,7 @@ def get_running_style(workstation, operation, physical_cell):
     if not result:
         result = frappe.db.sql("""
             SELECT 
-                itm.item_name as style,
+                itm.custom_style_master as style,
                 itm.name as item
             FROM `tabItem Scan Log` sl
             INNER JOIN `tabProduction Item` pi on pi.name = sl.production_item
