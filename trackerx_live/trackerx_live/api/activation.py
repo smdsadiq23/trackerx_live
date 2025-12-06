@@ -236,7 +236,7 @@ def create_production_item(
             # Legacy direct-link check (defensive)
             existing_pi = frappe.get_all(
                 "Production Item",
-                filters={"tracking_tag": tag_id},
+                filters={"tracking_tag": tag_id, "tracking_status": "Active"},
                 fields=["name"],
                 limit=1,
             )
