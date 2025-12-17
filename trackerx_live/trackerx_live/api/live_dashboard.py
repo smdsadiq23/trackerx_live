@@ -16,16 +16,39 @@ def _norm(s):
     return s.strip().lower() if isinstance(s, str) else None
 
 
+def _get_op_map_parenttype() -> str:
+    """
+    Helper: return the parenttype ("Cut Kit Plan" or "Work Order")
+    based on TrackerX Live Settings.op_map_source.
+    """
+    try:
+        settings = frappe.get_single("TrackerX Live Settings")
+        src = (getattr(settings, "op_map_source", None) or "Cut Kit Plan").strip()
+    except Exception:
+        src = "Cut Kit Plan"
+
+    if src == "Work Order":
+        return "Work Order"
+    return "Cut Kit Plan"
+
+
 def _get_cell_ckp_and_ends(physical_cell: str):
     """
-    Resolve the Cut Kit Plan (CKP) and configured first/last operation
+    Resolve the *route parent* (Cut Kit Plan OR Work Order, depending on
+    TrackerX Live Settings.op_map_source) and configured first/last operation
     for a given Physical Cell via child table:
-      `Physical Cell First and Last Operation` (child of Cut Kit Plan).
-    Returns: (ckp_name, first_operation, last_operation)
+      `Physical Cell First and Last Operation`.
+
+    Returns: (route_parent_name, first_operation, last_operation)
     """
+    if not physical_cell:
+        return None, None, None
+
+    parenttype = _get_op_map_parenttype()
+
     rows = frappe.get_all(
         "Physical Cell First and Last Operation",
-        filters={"physical_cell": physical_cell},
+        filters={"physical_cell": physical_cell, "parenttype": parenttype},
         fields=["parent", "first_operation", "last_operation"],
         order_by="modified desc",
         limit=1,
@@ -37,17 +60,18 @@ def _get_cell_ckp_and_ends(physical_cell: str):
     return row.get("parent"), row.get("first_operation"), row.get("last_operation")
 
 
-def _get_inhouse_route_ops_for_cell(ckp_name: str, physical_cell: str):
+def _get_inhouse_route_ops_for_cell(route_parent: str, physical_cell: str):
     """
-    Build an ordered list of in-house operations for this cell & CKP,
-    using Operation Map + Physical Cell Operation, ignoring outsourced ops.
+    Build an ordered list of in-house operations for this cell & route parent
+    (Cut Kit Plan OR Work Order), using Operation Map + Physical Cell Operation,
+    ignoring outsourced ops.
 
     - Take only operations mapped to this Physical Cell (Physical Cell Operation).
-    - Filter Operation Map rows of that CKP for those operations.
+    - Filter Operation Map rows of that parent for those operations.
     - Drop outsourced operations using _outsourced_ops_for_ckp_with_fallback.
     - Return a de-duplicated list ordered by sequence_no.
     """
-    if not ckp_name or not physical_cell:
+    if not route_parent or not physical_cell:
         return []
 
     # Operations configured for this cell
@@ -59,11 +83,11 @@ def _get_inhouse_route_ops_for_cell(ckp_name: str, physical_cell: str):
     if not cell_ops:
         return []
 
-    outsourced_norms = _outsourced_ops_for_ckp_with_fallback(ckp_name) or set()
+    outsourced_norms = _outsourced_ops_for_ckp_with_fallback(route_parent) or set()
 
     opmap_rows = frappe.get_all(
         "Operation Map",
-        filters={"parent": ckp_name, "operation": ["in", cell_ops]},
+        filters={"parent": route_parent, "operation": ["in", cell_ops]},
         fields=["operation", "sequence_no"],
         order_by="sequence_no asc",
     )
@@ -89,12 +113,12 @@ def _get_inhouse_route_ops_for_cell(ckp_name: str, physical_cell: str):
     return route_ops
 
 
-def _prev_inhouse_op_for_cell(ckp_name: str, physical_cell: str, operation: str):
+def _prev_inhouse_op_for_cell(route_parent: str, physical_cell: str, operation: str):
     """
-    Given a CKP + Physical Cell + current operation, return the previous
-    in-house operation in that cell's route (ignoring outsourced ops).
+    Given a route parent (CKP or Work Order) + Physical Cell + current operation,
+    return the previous in-house operation in that cell's route (ignoring outsourced ops).
     """
-    route_ops = _get_inhouse_route_ops_for_cell(ckp_name, physical_cell)
+    route_ops = _get_inhouse_route_ops_for_cell(route_parent, physical_cell)
     if not route_ops:
         return None
 
@@ -982,13 +1006,15 @@ def get_wip(workstation, operation, physical_cell):
       WIP(op) = number of Production Items that:
         1) Have at least one COMPLETED log at ANY non-outsourced
            previous operation in the Operation Map
+           (for the configured route source: CKP or Work Order)
            with status in GOOD_WIP_STATUSES; AND
         2) Do NOT have ANY COMPLETED log at this operation yet
            (even if that log is a defect status).
 
     Notes:
       - Previous operations are derived purely from Operation Map
-        (parent = CKP), ignoring outsourced operations defined in
+        (parent = Cut Kit Plan OR Work Order, based on settings),
+        ignoring outsourced operations defined in
         'Cut Kit Operations' (production_type = 'Outsourced').
       - physical_cell is ignored here on purpose so that WIP works
         across cells (e.g., cutting → sewing).
@@ -1001,27 +1027,33 @@ def get_wip(workstation, operation, physical_cell):
     if not operation:
         return 0
 
-    # 1) Find previous in-house operations from Operation Map (global, not per cell)
+    parenttype = _get_op_map_parenttype()
+
+    # 1) Find previous in-house operations from Operation Map (global, not per cell),
+    #    but restricted to the configured parenttype (CKP vs Work Order).
     opmap_rows = frappe.get_all(
         "Operation Map",
         filters={"next_operation": operation},
-        fields=["operation", "parent"],
+        fields=["operation", "parent", "parenttype"],
     )
     if not opmap_rows:
         return 0
 
     prev_ops = set()
     for r in opmap_rows:
-        prev_op = r.get("operation")
-        ckp_name = r.get("parent")
-        if not prev_op:
+        if r.get("parenttype") != parenttype:
             continue
 
-        # Check if this prev_op is marked as Outsourced in CKP
+        prev_op = r.get("operation")
+        route_parent = r.get("parent")
+        if not prev_op or not route_parent:
+            continue
+
+        # Check if this prev_op is marked as Outsourced under this parent
         is_outsourced = frappe.db.exists(
             "Cut Kit Operations",
             {
-                "parent": ckp_name,
+                "parent": route_parent,
                 "operation": prev_op,
                 "production_type": "Outsourced",
             },
@@ -1032,7 +1064,7 @@ def get_wip(workstation, operation, physical_cell):
         prev_ops.add(prev_op)
 
     if not prev_ops:
-        # No in-house previous operation for this op
+        # No in-house previous operation for this op under the configured route source
         return 0
 
     # 2) All items that have "good" completed logs at *any* previous op
@@ -1080,7 +1112,8 @@ def get_cell_wip(workstation, operation, physical_cell):
     Cell WIP (queue inside the whole cell).
 
     Definition:
-      - Use Physical Cell's FIRST and LAST operations (per CKP) to define the cell window.
+      - Use Physical Cell's FIRST and LAST operations (for the configured
+        route source: CKP or Work Order) to define the cell window.
       - Cell WIP = pieces that:
           • have a COMPLETED log at the FIRST in-house operation
             with status in GOOD_WIP_STATUSES; AND
@@ -1093,15 +1126,15 @@ def get_cell_wip(workstation, operation, physical_cell):
     if not physical_cell:
         return 0
 
-    ckp_name, first_op, last_op = _get_cell_ckp_and_ends(physical_cell)
-    if not ckp_name:
+    route_parent, first_op, last_op = _get_cell_ckp_and_ends(physical_cell)
+    if not route_parent:
         return 0
 
-    outsourced_norms = _outsourced_ops_for_ckp_with_fallback(ckp_name) or set()
+    outsourced_norms = _outsourced_ops_for_ckp_with_fallback(route_parent) or set()
 
     # If configured ends missing or outsourced, fall back to first/last in-house ops
     if not first_op or not last_op or _norm(first_op) in outsourced_norms or _norm(last_op) in outsourced_norms:
-        route_ops = _get_inhouse_route_ops_for_cell(ckp_name, physical_cell)
+        route_ops = _get_inhouse_route_ops_for_cell(route_parent, physical_cell)
         if len(route_ops) < 2:
             return 0
         first_op, last_op = route_ops[0], route_ops[-1]

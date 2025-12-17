@@ -54,6 +54,48 @@ def _get_final_inhouse_op_from_ckp(ckp_doc, component_id: str, outsourced_ops: s
     return finals[-1]
 
 
+def _get_final_inhouse_op_from_work_order(wo_name: str, outsourced_ops: set[str]) -> Optional[str]:
+    """
+    Return the final *in-house* operation for a Work Order route, using Operation Map rows
+    where parent = Work Order.name.
+
+    - Build a simple op -> next_operation graph from `Operation Map` child rows.
+    - Ignore any operation / next_operation whose normalized name is in outsourced_ops.
+    - Final in-house ops are nodes that never appear as a non-outsourced `next_operation`.
+    - If multiple, pick the one with the highest sequence_no (defined > None).
+    """
+    if not wo_name:
+        return None
+
+    rows = frappe.get_all(
+        "Operation Map",
+        filters={"parent": wo_name},
+        fields=["operation", "next_operation", "sequence_no"],
+        order_by="sequence_no asc",
+    )
+    if not rows:
+        return None
+
+    ops, next_ops = set(), set()
+    seq_map: Dict[str, Optional[int]] = {}
+    for r in rows:
+        op = r.get("operation")
+        nx = r.get("next_operation")
+        if op:
+            seq_map[op] = r.get("sequence_no")
+            if _norm(op) not in outsourced_ops:
+                ops.add(op)
+        if nx and _norm(nx) not in outsourced_ops:
+            next_ops.add(nx)
+
+    finals = list(ops - next_ops)
+    if not finals:
+        return None
+
+    finals.sort(key=lambda x: (seq_map.get(x) is None, seq_map.get(x, -1), _norm(x) or x))
+    return finals[-1]
+
+
 def check_and_unlink_if_final_operation(production_item_doc) -> None:
     """
     Deactivate active tag mappings for this PI on final in-house op and set PI tracking_status
@@ -110,14 +152,21 @@ def check_and_unlink_if_final_operation(production_item_doc) -> None:
 
 def check_and_complete_production_item(production_item_doc, current_operation: Optional[str]) -> None:
     """
-    Decide completion by CKP Operation Map ONLY (no Tracking Order Operation Map),
-    treating the **final in-house** op as the true terminal step (outsourced CKP
-    steps are excluded).
+    Decide completion based on the configured Operation Map source:
 
-      - If current_operation == final_inhouse_op:
-          * mark Production Item 'Completed' (idempotent),
-          * auto-unlink tag if setting enabled,
-          * if all items completed → mark Tracking Order 'Completed'.
+      - If TrackerX Live Settings.op_map_source == "Cut Kit Plan":
+          * use CKP Operation Map (per-component, outsourced-aware) via Cut Kit Plan.
+      - If op_map_source == "Work Order":
+          * use Work Order's Operation Map (parent = Work Order) and outsourced ops
+            attached to that Work Order (Cut Kit Operations with production_type='Outsourced').
+
+    In both cases, we treat the **final in-house** op as the true terminal step
+    (outsourced steps are excluded). When the current scan's operation equals the
+    final in-house op:
+
+      * mark Production Item 'Completed' (idempotent),
+      * auto-unlink tag if setting enabled,
+      * if all items completed → mark Tracking Order 'Completed'.
     """
     try:
         if not current_operation:
@@ -138,40 +187,77 @@ def check_and_complete_production_item(production_item_doc, current_operation: O
 
         settings = frappe.get_single("TrackerX Live Settings")
         auto_unlink = bool(getattr(settings, "auto_unlink_at_final_operation", False))
+        op_map_source = (getattr(settings, "op_map_source", None) or "Cut Kit Plan").strip()
 
-        # 1) CKP for this PI (DUT-aware via SOP helper: uses parent bundle when needed)
-        ckp_name = SequenceOfOpeationUtil._ckp_name_for_pi(
-            production_item_doc.name,
-            production_item_doc.production_item_number,
-        )
-        if not ckp_name:
-            frappe.log_error(
-                f"No CKP found (SOP-style) for Production Item "
-                f"{production_item_doc.name}/{production_item_doc.production_item_number}",
-                "check_and_complete_production_item",
+        # --------------------------------------------------
+        # Resolve final in-house operation based on source
+        # --------------------------------------------------
+        final_inhouse_op: Optional[str] = None
+
+        if op_map_source == "Work Order":
+            # Work Order–Operation Map scenario (no CKP required)
+            wo_name = SequenceOfOpeationUtil._wo_name_for_pi(
+                production_item_doc.name,
+                production_item_doc.production_item_number,
             )
-            return
+            if not wo_name:
+                frappe.log_error(
+                    f"No Work Order found (SOP-style) for Production Item "
+                    f"{production_item_doc.name}/{production_item_doc.production_item_number}",
+                    "check_and_complete_production_item",
+                )
+                return
 
-        ckp_doc = frappe.get_doc("Cut Kit Plan", ckp_name)
+            # Outsourced ops tied to this Work Order
+            outsourced_ops: set[str] = SequenceOfOpeationUtil._outsourced_ops_for_ckp(wo_name)
 
-        # 2) Resolve outsourced CKP ops (normalized) using the same helper as SOP
-        outsourced_ops: set[str] = SequenceOfOpeationUtil._outsourced_ops_for_ckp(ckp_name)
-
-        # 3) Determine final in-house operation (component docname only)
-        final_inhouse_op = _get_final_inhouse_op_from_ckp(
-            ckp_doc,
-            component_id=production_item_doc.component,
-            outsourced_ops=outsourced_ops,
-        )
-        if not final_inhouse_op:
-            frappe.log_error(
-                f"Could not resolve final in-house operation from CKP {ckp_name} "
-                f"(component docname: {production_item_doc.component})",
-                "check_and_complete_production_item",
+            final_inhouse_op = _get_final_inhouse_op_from_work_order(
+                wo_name=wo_name,
+                outsourced_ops=outsourced_ops,
             )
-            return
+            if not final_inhouse_op:
+                frappe.log_error(
+                    f"Could not resolve final in-house operation from Work Order {wo_name}",
+                    "check_and_complete_production_item",
+                )
+                return
 
+        else:
+            # Default / legacy path: CKP-based scenario
+            ckp_name = SequenceOfOpeationUtil._ckp_name_for_pi(
+                production_item_doc.name,
+                production_item_doc.production_item_number,
+            )
+            if not ckp_name:
+                frappe.log_error(
+                    f"No CKP found (SOP-style) for Production Item "
+                    f"{production_item_doc.name}/{production_item_doc.production_item_number}",
+                    "check_and_complete_production_item",
+                )
+                return
+
+            ckp_doc = frappe.get_doc("Cut Kit Plan", ckp_name)
+
+            # Resolve outsourced CKP ops (normalized) using the same helper as SOP
+            outsourced_ops: set[str] = SequenceOfOpeationUtil._outsourced_ops_for_ckp(ckp_name)
+
+            # Determine final in-house operation (component docname only)
+            final_inhouse_op = _get_final_inhouse_op_from_ckp(
+                ckp_doc,
+                component_id=production_item_doc.component,
+                outsourced_ops=outsourced_ops,
+            )
+            if not final_inhouse_op:
+                frappe.log_error(
+                    f"Could not resolve final in-house operation from CKP {ckp_name} "
+                    f"(component docname: {production_item_doc.component})",
+                    "check_and_complete_production_item",
+                )
+                return
+
+        # --------------------------------------------------
         # 4) Only proceed if we're at the (in-house) final
+        # --------------------------------------------------
         if _norm(current_operation) != _norm(final_inhouse_op):
             return
 
