@@ -6,6 +6,8 @@
  "engine": "InnoDB",
  "field_order": [
   "production_flow_tab",
+  "operation_map_source_section",
+  "op_map_source",
   "component_production_flow_section",
   "component_defective_unit_tagging",
   "component_allow_partial_bundle_flow",
@@ -202,13 +204,26 @@
    "fieldtype": "Int",
    "label": "Cell Output Quality and Capacity",
    "non_negative": 1
+  },
+  {
+   "fieldname": "operation_map_source_section",
+   "fieldtype": "Section Break",
+   "label": "Operation Map Source"
+  },
+  {
+   "fieldname": "op_map_source",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Source",
+   "options": "\nWork Order\nCut Kit Plan",
+   "reqd": 1
   }
  ],
  "grid_page_length": 50,
  "index_web_pages_for_search": 1,
  "issingle": 1,
  "links": [],
- "modified": "2025-10-10 19:08:42.040284",
+ "modified": "2025-12-16 13:41:04.908642",
  "modified_by": "Administrator",
  "module": "TrackerX Live",
  "name": "TrackerX Live Settings",

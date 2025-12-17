@@ -149,18 +149,18 @@ def _has_activation_completed_for_parent_bc_of_partial_bundle(pi_name: str) -> b
 
 class SequenceOfOpeationUtil:
     """
-    SOP validator with CKP-first routing and activation enforcement.
+    SOP validator with CKP / Work Order routing and activation enforcement.
 
     Strict OFF:
       • Forward-only. Back-scans are blocked based on the MAX route index previously reached
         by ANY non-cancelled log (Draft or Completed) mapped to the route.
-      • Outsourced CKP steps are ignored for progression/barrier.
+      • Outsourced steps are ignored for progression/barrier.
       • For DUT child items, parent + child logs are considered together.
       • Moving to a DIFFERENT operation requires that the last completed status is one of:
         Activated, Counted, Pass, SP Pass, Unlink Link.
 
     Strict ON:
-      • Enforces exact previous step (skipping outsourced CKP steps) and activation-first.
+      • Enforces exact previous step (skipping outsourced steps) and activation-first.
       • For DUT child items, previous/activation checks consider parent + child logs.
       • Re-entry at the same operation is allowed when last completed status is a Rework.
       • Moving to a DIFFERENT operation also requires the last completed status to be in the
@@ -191,28 +191,41 @@ class SequenceOfOpeationUtil:
             parent_pi = _parent_pi_of(pi["name"])
             pi_names_for_history = [pi["name"]] + ([parent_pi] if parent_pi else [])
 
-            # Resolve CKP and outsourced ops list (normalized)
-            ckp_name_for_pi = SequenceOfOpeationUtil._ckp_name_for_pi(
-                pi["name"], pi["production_item_number"]
-            )
+            # Determine Operation Map source from settings
+            try:
+                trackerx_settings = frappe.get_single("TrackerX Live Settings")
+                op_map_source = getattr(trackerx_settings, "op_map_source", None) or "Cut Kit Plan"
+            except Exception:
+                op_map_source = "Cut Kit Plan"
 
-            # Prefer CKP Operation Map; no Tracking Order fallback (by design)
+            # Resolve route parent (CKP name or Work Order name) for outsourced-ops lookup
+            if op_map_source == "Work Order":
+                route_parent = SequenceOfOpeationUtil._wo_name_for_pi(
+                    pi["name"], pi["production_item_number"]
+                )
+            else:
+                route_parent = SequenceOfOpeationUtil._ckp_name_for_pi(
+                    pi["name"], pi["production_item_number"]
+                )
+
+            # Prefer Operation Map from the configured source (CKP or Work Order)
             opmap_rows, source = _get_best_opmap_rows_with_fallback(
-                tracking_order=pi["tracking_order"],  # kept in signature; unused
+                tracking_order=pi["tracking_order"],  # kept in signature; unused inside for CKP/WO branch
                 component_id=pi["component"],
                 production_item=pi["name"],
                 production_item_number=pi["production_item_number"],
             )
             if not opmap_rows:
+                msg_source = "Work Order" if op_map_source == "Work Order" else "Cut Kit Plan"
                 return ValidationResult(
                     False,
                     "NOT_IN_ROUTE",
-                    _("Operation Map not found under Cut Kit Plan for this item."),
-                    context={"pi": pi},
+                    _("Operation Map not found under {0} for this item.").format(msg_source),
+                    context={"pi": pi, "op_map_source": op_map_source},
                 )
 
-            # Load outsourced ops with fallback too
-            outsourced_ckp_ops = _outsourced_ops_for_ckp_with_fallback(ckp_name_for_pi)
+            # Load outsourced ops with fallback (parent is either CKP name or Work Order name)
+            outsourced_ckp_ops = _outsourced_ops_for_ckp_with_fallback(route_parent)
 
             # Allow tail steps that appear only as next_operation
             ops = {r["operation"] for r in opmap_rows if r.get("operation")}
@@ -316,7 +329,7 @@ class SequenceOfOpeationUtil:
                             },
                         )
 
-                # Compute barrier from combined logs (parent + child), ignoring outsourced CKP ops
+                # Compute barrier from combined logs (parent + child), ignoring outsourced steps
                 barrier_idx, barrier_details = _max_route_index_reached_multi(
                     pi_names=pi_names_for_history,
                     order_index_map=order_index_map,
@@ -345,7 +358,12 @@ class SequenceOfOpeationUtil:
                     )
 
                 # Forward or same → allow
-                return ValidationResult(True, "OK", None, context={"route_count": len(opmap_rows), "map_source": source, "parent_pi": parent_pi})
+                return ValidationResult(
+                    True,
+                    "OK",
+                    None,
+                    context={"route_count": len(opmap_rows), "map_source": source, "parent_pi": parent_pi},
+                )
 
             # -----------------------------
             # Strict sequence enforcement (strict flow ON)
@@ -356,7 +374,12 @@ class SequenceOfOpeationUtil:
             # Re-entry allowance: if the most recent completed op equals the current op
             # AND that last status is a rework-type, permit this scan (one-step re-entry)
             if _norm(last_op) == _norm(operation) and last_status_norm in _REWORK_STATUSES_NORM:
-                return ValidationResult(True, "OK", None, context={"route_count": len(opmap_rows), "map_source": source, "parent_pi": parent_pi})
+                return ValidationResult(
+                    True,
+                    "OK",
+                    None,
+                    context={"route_count": len(opmap_rows), "map_source": source, "parent_pi": parent_pi},
+                )
 
             # -----------------------------
             # Status guard for STRICT ON:
@@ -385,7 +408,7 @@ class SequenceOfOpeationUtil:
             # Activation satisfied if last op is activation-like OR any activation-status log exists
             last_was_activation = _is_activation_like(last_op) or (last_status_norm == "activated")
 
-            # Skip outsourced CKP steps when deriving effective expected previous
+            # Skip outsourced steps when deriving effective expected previous
             ep = expected_prev
             while ep and _norm(ep) in outsourced_ckp_ops:
                 ep = SequenceOfOpeationUtil._prev_op_from_map(opmap_rows, ep)
@@ -398,8 +421,16 @@ class SequenceOfOpeationUtil:
                         expected_prev
                     )
                     return ValidationResult(
-                        False, "STRICT_PREV_REQUIRED", msg, expected_prev, last_op,
-                        {"recent_logs": SequenceOfOpeationUtil._recent_logs(pi["name"], 5), "map_source": source, "parent_pi": parent_pi}
+                        False,
+                        "STRICT_PREV_REQUIRED",
+                        msg,
+                        expected_prev,
+                        last_op,
+                        {
+                            "recent_logs": SequenceOfOpeationUtil._recent_logs(pi["name"], 5),
+                            "map_source": source,
+                            "parent_pi": parent_pi,
+                        },
                     )
 
             # Case B: first mapped op (or all previous outsourced so ep became None) → require Activation first
@@ -407,8 +438,16 @@ class SequenceOfOpeationUtil:
                 if not last_was_activation:
                     msg = _("Strict Operation Flow: please scan Activation before '{0}'.").format(operation)
                     return ValidationResult(
-                        False, "STRICT_PREV_REQUIRED", msg, "Activation", last_op,
-                        {"recent_logs": SequenceOfOpeationUtil._recent_logs(pi["name"], 5), "map_source": source, "parent_pi": parent_pi}
+                        False,
+                        "STRICT_PREV_REQUIRED",
+                        msg,
+                        "Activation",
+                        last_op,
+                        {
+                            "recent_logs": SequenceOfOpeationUtil._recent_logs(pi["name"], 5),
+                            "map_source": source,
+                            "parent_pi": parent_pi,
+                        },
                     )
 
             # Case C: normal previous op
@@ -418,11 +457,24 @@ class SequenceOfOpeationUtil:
                         expected_prev
                     )
                     return ValidationResult(
-                        False, "STRICT_PREV_REQUIRED", msg, expected_prev, last_op,
-                        {"recent_logs": SequenceOfOpeationUtil._recent_logs(pi["name"], 5), "map_source": source, "parent_pi": parent_pi}
+                        False,
+                        "STRICT_PREV_REQUIRED",
+                        msg,
+                        expected_prev,
+                        last_op,
+                        {
+                            "recent_logs": SequenceOfOpeationUtil._recent_logs(pi["name"], 5),
+                            "map_source": source,
+                            "parent_pi": parent_pi,
+                        },
                     )
 
-            return ValidationResult(True, "OK", None, context={"route_count": len(opmap_rows), "map_source": source, "parent_pi": parent_pi})
+            return ValidationResult(
+                True,
+                "OK",
+                None,
+                context={"route_count": len(opmap_rows), "map_source": source, "parent_pi": parent_pi},
+            )
 
         except frappe.ValidationError as ve:
             return ValidationResult(False, "UNEXPECTED", str(ve))
@@ -483,8 +535,11 @@ class SequenceOfOpeationUtil:
           - norm_to_canon: {norm(op) -> canonical op in the route}
           - activation_canon: the canonical name in the route that is activation-like (if any)
         """
-        seq_by_op: Dict[str, Optional[int]] = {r["operation"]: r.get("sequence_no")
-                                              for r in opmap_rows if r.get("operation")}
+        seq_by_op: Dict[str, Optional[int]] = {
+            r["operation"]: r.get("sequence_no")
+            for r in opmap_rows
+            if r.get("operation")
+        }
         # Unique defined sequence numbers ascending
         defined = sorted({s for s in seq_by_op.values() if s is not None})
         seq_to_rank = {s: i for i, s in enumerate(defined)}
@@ -514,11 +569,25 @@ class SequenceOfOpeationUtil:
     @staticmethod
     def _get_best_opmap_rows(
         *,
-        tracking_order: str,                 # kept for signature compatibility (unused)
+        tracking_order: str,                 # kept for signature compatibility (unused directly)
         component_id: Optional[str],
         production_item: Optional[str],
         production_item_number: Optional[str],
     ) -> Tuple[List[Dict[str, Any]], str]:
+        """
+        Resolve the best Operation Map rows for this PI based on TrackerX Live Settings:
+
+        - If op_map_source = "Cut Kit Plan":
+            Use CKP via _ckp_name_for_pi and parent = CKP name.
+
+        - If op_map_source = "Work Order":
+            Resolve Work Order via Production Item -> Tracking Order -> Tracking Order Bundle Configuration,
+            then use parent = Work Order.name for Operation Map.
+
+        NOTE:
+        - No cross-fallback between CKP and Work Order.
+        - If op_map_source is missing or invalid, treat as misconfigured and return NONE.
+        """
         comp_id = component_id or None
         comp_name = _component_name_from_id(component_id)
 
@@ -533,7 +602,35 @@ class SequenceOfOpeationUtil:
                 order_by="sequence_no asc",
             )
 
-        # CKP via bundle details (DUT-aware _ckp_name_for_pi)
+        # Read op_map_source strictly from settings; no default fallback
+        try:
+            s = frappe.get_single("TrackerX Live Settings")
+            op_map_source_raw = getattr(s, "op_map_source", None)
+            op_map_source = (op_map_source_raw or "").strip()
+        except Exception:
+            op_map_source = ""
+
+        # If not explicitly one of the two allowed values, treat as misconfigured
+        if op_map_source not in ("Cut Kit Plan", "Work Order"):
+            return [], "NONE"
+
+        # --- Work Order route ---
+        if op_map_source == "Work Order":
+            wo_name = SequenceOfOpeationUtil._wo_name_for_pi(production_item, production_item_number)
+            if not wo_name:
+                return [], "NONE"
+
+            rows: List[Dict[str, Any]] = fetch(wo_name, comp_id) if comp_id else []
+            if not rows and comp_name:
+                rows = fetch(wo_name, comp_name)
+            if not rows:
+                rows = fetch(wo_name, None)
+            if rows:
+                return rows, "WorkOrder"
+            return [], "NONE"
+
+        # --- CKP route ---
+        # op_map_source == "Cut Kit Plan" at this point
         ckp_name = SequenceOfOpeationUtil._ckp_name_for_pi(production_item, production_item_number)
         if ckp_name:
             rows = fetch(ckp_name, comp_id) if comp_id else []
@@ -544,7 +641,7 @@ class SequenceOfOpeationUtil:
             if rows:
                 return rows, "CKP"
 
-        # No Tracking Order fallback by design
+        # No Operation Map found for configured source
         return [], "NONE"
 
     @staticmethod
@@ -603,24 +700,82 @@ class SequenceOfOpeationUtil:
         return None
 
     @staticmethod
+    def _wo_name_for_pi(pi_name: Optional[str], pi_number: Optional[str]) -> Optional[str]:
+        """
+        Resolve Work Order for a Production Item via Tracking Order:
+
+        Production Item.tracking_order -> Tracking Order.name
+        Tracking Order Bundle Configuration.parent = Tracking Order.name
+        Tracking Order Bundle Configuration.work_order (LIMIT 1) -> Work Order.name
+        """
+        if not pi_name and not pi_number:
+            return None
+
+        tracking_order = None
+
+        # 1) Prefer direct lookup by PI name
+        if pi_name:
+            tracking_order = frappe.db.get_value(
+                "Production Item",
+                pi_name,
+                "tracking_order"
+            )
+
+        # 2) Fallback: lookup PI by production_item_number
+        if not tracking_order and pi_number:
+            tracking_order = frappe.db.get_value(
+                "Production Item",
+                {"production_item_number": pi_number},
+                "tracking_order"
+            )
+
+        if not tracking_order:
+            return None
+
+        # 3) From Tracking Order -> Tracking Order Bundle Configuration -> Work Order
+        rows = frappe.db.sql(
+            """
+            SELECT work_order
+            FROM `tabTracking Order Bundle Configuration`
+            WHERE parent = %s
+              AND IFNULL(work_order, '') != ''
+            ORDER BY creation ASC
+            LIMIT 1
+            """,
+            (tracking_order,),
+            as_dict=True,
+        )
+
+        if rows and rows[0].get("work_order"):
+            return rows[0]["work_order"]
+
+        return None
+
+    @staticmethod
     def _outsourced_ops_for_ckp(ckp_name: Optional[str]) -> set[str]:
         """
-        Return set of normalized operation names from CKP child table 'Cut Kit Operations'
-        where production_type = 'Outsourced'.
+        Return set of normalized operation names from 'Cut Kit Operations'
+        where production_type = 'Outsourced' for the given parent.
+
+        NOTE: 'ckp_name' is used generically as the parent key; in Work Order mode
+        this will actually be the Work Order name.
         """
         if not ckp_name:
             return set()
         rows = frappe.get_all(
-                "Cut Kit Operations",
-                filters={"parent": ckp_name, "production_type": "Outsourced"},
-                fields=["operation"],
+            "Cut Kit Operations",
+            filters={"parent": ckp_name, "production_type": "Outsourced"},
+            fields=["operation"],
         )
         return {_norm(r.get("operation")) for r in rows if r.get("operation")}
 
     @staticmethod
     def _prev_op_from_map(map_rows: List[Dict[str, Any]], target_op: str) -> Optional[str]:
-        backlinks = {_norm(r.get("next_operation")): _norm(r.get("operation"))
-                     for r in map_rows if r.get("next_operation")}
+        backlinks = {
+            _norm(r.get("next_operation")): _norm(r.get("operation"))
+            for r in map_rows
+            if r.get("next_operation")
+        }
         t = _norm(target_op)
         if t in backlinks and backlinks[t]:
             # return original-cased previous op for UX
@@ -709,7 +864,7 @@ class SequenceOfOpeationUtil:
     ) -> Tuple[Optional[int], Dict[str, Any]]:
         """
         Look at ALL non-cancelled Item Scan Logs for this PI and compute the MAX
-        route index reached (Draft or Completed). Ignore outsourced CKP steps and
+        route index reached (Draft or Completed). Ignore outsourced steps and
         operations not present in the route. Returns (max_idx, details).
         """
         logs = frappe.get_all(
@@ -838,7 +993,7 @@ def _max_route_index_reached_multi(
 ) -> Tuple[Optional[int], Dict[str, Any]]:
     """
     Compute MAX route index reached considering ALL non-cancelled logs
-    of the provided PIs (typically [child, parent]). Ignore outsourced CKP steps.
+    of the provided PIs (typically [child, parent]). Ignore outsourced steps.
     """
     if not pi_names:
         return None, {"last_op": None, "logs_considered": 0}
@@ -965,7 +1120,7 @@ def _outsourced_ops_for_ckp_with_fallback(ckp_name: Optional[str]) -> set[str]:
 def clear_opmap_cache_on_change(doc, method):
     """
     Hook this to Operation Map / Tracking Order / Cut Kit Plan / Cut Kit Operations /
-    Cut Kit Plan Bundle Details on updates/inserts/deletes.
+    Cut Kit Plan Bundle Details / Work Order on updates/inserts/deletes.
     """
     try:
         bump_route_cache_version()  # bump version so new lookups miss old LRU keys
