@@ -143,8 +143,6 @@ def device_choosen_workstation(device_identifier, ws_name, device_identifer_type
         digital_device_ws_map.link_status = "Linked"
         digital_device_ws_map.insert()
 
-
-
         return {
              "status": "success"
         }

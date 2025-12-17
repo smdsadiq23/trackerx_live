@@ -183,6 +183,11 @@ doc_events = {
         "on_update":    "trackerx_live.trackerx_live.utils.sequence_of_operation.clear_opmap_cache_on_change",
         "on_trash":     "trackerx_live.trackerx_live.utils.sequence_of_operation.clear_opmap_cache_on_change",
     },
+    "Work Order": {
+        "after_insert": "trackerx_live.trackerx_live.utils.sequence_of_operation.clear_opmap_cache_on_change",
+        "on_update":    "trackerx_live.trackerx_live.utils.sequence_of_operation.clear_opmap_cache_on_change",
+        "on_trash":     "trackerx_live.trackerx_live.utils.sequence_of_operation.clear_opmap_cache_on_change",
+    },    
 }
 
 
