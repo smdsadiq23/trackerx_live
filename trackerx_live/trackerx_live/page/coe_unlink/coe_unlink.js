@@ -12,13 +12,11 @@ frappe.pages['coe-unlink'].on_page_load = function(wrapper) {
 class COEUnlinkPage {
     constructor(page) {
         this.page = page;
-        this.current_tags = []; // Changed to array for multiple tags
-        this.selected_items = []; // Store selected production items
+        this.current_tags = [];
+        this.selected_items = [];
 
         // RFID Scanner properties
         this.rfidScannerActive = false;
-        this.scannedRfidData = '';
-        this.isScanning = false;
         this.scanBuffer = '';
         this.scanTimeout = null;
 
@@ -35,6 +33,8 @@ class COEUnlinkPage {
         setTimeout(() => {
             this.activateRFIDScanner();
         }, 1000);
+        
+        this.log_to_console('COE Unlink page initialized');
     }
 
     create_layout() {
@@ -56,7 +56,6 @@ class COEUnlinkPage {
                             <label for="rfid-input" class="form-label">
                                 <i class="fa fa-tags"></i> RFID Tag Numbers (Comma Separated)
                             </label>
-                            <!-- RFID Input Field -->
                             <div class="input-group input-group-lg mb-3">
                                 <span class="input-group-text">
                                     <i class="fa fa-barcode"></i>
@@ -71,12 +70,10 @@ class COEUnlinkPage {
                                 </button>
                             </div>
 
-                            <!-- Scanner Status -->
                             <div id="scanner-status" class="mb-3 text-center">
                                 <small class="text-muted">RFID Scanner: Inactive (Multi-scan enabled)</small>
                             </div>
 
-                            <!-- Action Buttons -->
                             <div class="d-flex gap-3 justify-content-center mb-3 flex-wrap">
                                 <button class="btn btn-success btn-lg" id="activate-scanner-btn">
                                     <i class="fa fa-radio-handheld"></i> Activate Scanner
@@ -89,7 +86,6 @@ class COEUnlinkPage {
                                 </button>
                             </div>
 
-                            <!-- Stats -->
                             <div class="row text-center mb-3" id="scan-stats" style="display: none;">
                                 <div class="col-md-3">
                                     <div class="stat-box">
@@ -117,7 +113,6 @@ class COEUnlinkPage {
                                 </div>
                             </div>
 
-                            <!-- Help Text -->
                             <small class="form-text text-muted text-center d-block">
                                 <i class="fa fa-info-circle"></i>
                                 Activate scanner and scan RFID tags, or manually enter tag numbers separated by commas
@@ -126,10 +121,8 @@ class COEUnlinkPage {
                     </div>
                 </div>
 
-                <!-- Status Display -->
                 <div id="status-display" class="status-section"></div>
 
-                <!-- Production Items List -->
                 <div id="items-list" class="items-list-section" style="display: none;">
                     <div class="card">
                         <div class="card-header bg-info text-white d-flex justify-content-between align-items-center">
@@ -158,7 +151,6 @@ class COEUnlinkPage {
                     </div>
                 </div>
 
-                <!-- History Section -->
                 <div class="history-section card mt-4">
                     <div class="card-header">
                         <h5><i class="fa fa-history"></i> Recent Unlink Operations</h5>
@@ -172,6 +164,19 @@ class COEUnlinkPage {
                                 <i class="fa fa-spinner fa-spin"></i> Loading history...
                             </div>
                         </div>
+                    </div>
+                </div>
+                
+                <!-- Debug Panel (hidden by default, can be shown with Ctrl+Shift+D) -->
+                <div id="debug-panel" class="card mt-4" style="display: none;">
+                    <div class="card-header bg-dark text-white">
+                        <h5><i class="fa fa-bug"></i> Debug Panel</h5>
+                        <button class="btn btn-sm btn-outline-light" id="clear-debug-btn">
+                            <i class="fa fa-trash"></i> Clear Logs
+                        </button>
+                    </div>
+                    <div class="card-body">
+                        <div id="debug-log" style="height: 200px; overflow-y: auto; font-family: monospace; font-size: 12px; background: #f8f9fa; padding: 10px; border-radius: 5px;"></div>
                     </div>
                 </div>
             </div>
@@ -270,10 +275,6 @@ class COEUnlinkPage {
 
                 .item-info {
                     flex: 1;
-                }
-
-                .item-actions {
-                    margin-left: 10px;
                 }
 
                 /* Button styling */
@@ -434,7 +435,7 @@ class COEUnlinkPage {
 
         // RFID input events
         $('#rfid-input').on('keypress', function(e) {
-            if (e.which === 13) { // Enter key
+            if (e.which === 13) {
                 e.preventDefault();
                 self.check_tags();
             }
@@ -485,7 +486,11 @@ class COEUnlinkPage {
             }
         });
 
-        // Auto-focus on RFID input
+        // Debug panel events
+        $('#clear-debug-btn').on('click', function() {
+            $('#debug-log').empty();
+        });
+
         setTimeout(() => {
             $('#rfid-input').focus();
         }, 500);
@@ -494,20 +499,23 @@ class COEUnlinkPage {
     setup_shortcuts() {
         const self = this;
 
-        // Keyboard shortcuts
         $(document).on('keydown', function(e) {
-            // Ctrl+A to select all items when list is visible
+            // Ctrl+Shift+D to toggle debug panel
+            if (e.ctrlKey && e.shiftKey && e.key === 'D') {
+                e.preventDefault();
+                $('#debug-panel').toggle();
+                self.log_to_console('Debug panel toggled');
+            }
+            
             if (e.ctrlKey && e.key === 'a' && $('#items-list').is(':visible')) {
                 e.preventDefault();
                 self.selectAllItems(true);
             }
-            // F5 to focus RFID input
-            if (e.which === 116) { // F5
+            if (e.which === 116) {
                 e.preventDefault();
                 $('#rfid-input').focus().select();
             }
-            // Escape to reset
-            if (e.which === 27) { // ESC
+            if (e.which === 27) {
                 self.reset_form();
             }
         });
@@ -521,7 +529,6 @@ class COEUnlinkPage {
             return;
         }
 
-        // Split by commas and clean up
         const tag_numbers = tag_input.split(',')
             .map(tag => tag.trim())
             .filter(tag => tag.length > 0);
@@ -532,12 +539,11 @@ class COEUnlinkPage {
         }
 
         this.current_tags = tag_numbers;
+        this.log_to_console(`Checking ${tag_numbers.length} tags: ${tag_numbers.join(', ')}`);
         this.show_loading(`Checking ${tag_numbers.length} tag(s)...`);
 
-        // Update stats
         this.updateStats(tag_numbers.length, 0, 0, 0);
 
-        // Check all tags using optimized bulk validation
         this.validate_multiple_tags(tag_numbers);
     }
 
@@ -545,55 +551,57 @@ class COEUnlinkPage {
         const self = this;
         this.selected_items = [];
         
-        // Clear previous items
         $('#items-container').empty();
         $('#items-list').hide();
         
         this.show_loading(`Validating ${tag_numbers.length} tag(s)...`);
+        this.log_to_console(`Calling validate_multiple_tags API with tags: ${tag_numbers.join(', ')}`);
         
         frappe.call({
             method: 'trackerx_live.trackerx_live.api.coe_unlink.validate_multiple_tags',
             args: { tag_numbers: tag_numbers.join(',') },
             callback: (response) => {
+                self.log_to_console(`validate_multiple_tags response received:`, response);
+                
                 if (response.message?.success) {
                     const results = response.message.results;
                     let eligibleTags = 0;
                     
                     results.forEach(result => {
+                        self.log_to_console(`Tag ${result.tag_number} result:`, result);
+                        
                         if (result.success && result.eligible) {
                             eligibleTags++;
                             const item = result.production_item;
                             item.tag_number = result.tag_number;
-                            item.selected = true; // Default to selected
+                            item.selected = true;
                             self.selected_items.push(item);
                             
-                            // Add item to display
                             self.add_item_to_list(item, result.tag_number, true);
                         } else if (result.success && !result.eligible) {
-                            // Tag is valid but not eligible (wrong tag type)
                             const item = result.production_item;
                             item.tag_number = result.tag_number;
                             self.add_ineligible_tag_to_list(item, result.tag_number, result.error);
                         } else {
-                            // Add invalid tag to display
                             self.add_invalid_tag_to_list(result.tag_number, result.error);
                         }
                     });
                     
-                    // Update stats
                     self.updateStats(tag_numbers.length, response.message.valid_tags, response.message.eligible_tags, self.selected_items.length);
                     
                     if (eligibleTags > 0) {
                         $('#items-list').slideDown();
                         self.updateBulkUnlinkButton();
                         self.show_success(`${eligibleTags} eligible tag(s) found out of ${tag_numbers.length} total tags`);
+                        self.log_to_console(`Found ${eligibleTags} eligible tags`);
                     } else {
                         self.show_error('No eligible tags found. Only NFC and RFID tags can be unlinked.');
+                        self.log_to_console('No eligible tags found');
                     }
                 } else {
                     const errorMsg = response.message?.error || 'Failed to validate tags';
+                    self.log_to_console(`Validation failed: ${errorMsg}`, response.message);
                     self.show_detailed_error('Tag Validation Failed', errorMsg, response.message);
-                    // Log to Frappe error log
                     self.log_to_frappe_error('validate_multiple_tags', errorMsg, { 
                         tag_numbers, 
                         response: response.message 
@@ -602,13 +610,12 @@ class COEUnlinkPage {
             },
             error: (error) => {
                 const errorMsg = 'System error during tag validation';
-                this.show_detailed_error('System Error', errorMsg, { error: error.message || String(error) });
-                // Log to Frappe error log
-                this.log_to_frappe_error('validate_multiple_tags', errorMsg, { 
+                self.log_to_console(`AJAX error: ${errorMsg}`, error);
+                self.show_detailed_error('System Error', errorMsg, { error: error.message || String(error) });
+                self.log_to_frappe_error('validate_multiple_tags', errorMsg, { 
                     tag_numbers, 
                     error: error.message || String(error) 
                 });
-                console.error(error);
             }
         });
     }
@@ -768,15 +775,12 @@ class COEUnlinkPage {
     }
 
     toggleItemSelection(tag, isSelected) {
-        // Find the item in selected_items and update its selected state
         const itemIndex = this.selected_items.findIndex(item => item.tag_number === tag);
         if (itemIndex > -1) {
             this.selected_items[itemIndex].selected = isSelected;
             
-            // Update card appearance
             $(`.item-card[data-tag="${tag}"]`).toggleClass('selected', isSelected);
             
-            // Update stats and button
             const selectedCount = this.selected_items.filter(item => item.selected).length;
             this.updateSelectedCount(selectedCount);
             this.updateBulkUnlinkButton();
@@ -830,41 +834,45 @@ class COEUnlinkPage {
         const tag_numbers = selectedItems.map(item => item.tag_number);
         const item_numbers = selectedItems.map(item => item.production_item_number || item.id).join(', ');
         
+        this.log_to_console(`Starting bulk unlink for ${selectedItems.length} items: ${tag_numbers.join(', ')}`);
+        
         frappe.confirm(
             `Are you sure you want to unlink ${selectedItems.length} production item(s)?<br>
             Items: ${item_numbers}<br><br>
             This action cannot be undone.`,
             () => {
                 this.show_loading(`Unlinking ${selectedItems.length} item(s)...`);
+                this.log_to_console(`Calling bulk_coe_unlink_production_items API with tags: ${tag_numbers.join(', ')}`);
 
                 frappe.call({
                     method: 'trackerx_live.trackerx_live.api.coe_unlink.bulk_coe_unlink_production_items',
                     args: { tag_numbers: tag_numbers.join(',') },
                     callback: (response) => {
+                        this.log_to_console(`bulk_coe_unlink_production_items response:`, response.message);
+                        
                         if (response.message?.success) {
+                            this.log_to_console(`Bulk unlink successful: ${response.message.successful_count} items unlinked`);
                             this.show_bulk_success_result(response.message, selectedItems.length);
                             this.add_bulk_to_history(response.message);
                         } else {
                             // Check if there are failed items with specific errors
                             if (response.message?.failed_items && response.message.failed_items.length > 0) {
-                                // Show detailed error for failed items
                                 const failedErrors = response.message.failed_items
                                     .map(item => `• Tag ${item.tag_number}: ${item.error}`)
                                     .join('<br>');
                                 
+                                this.log_to_console(`Bulk unlink partial failure: ${response.message.failed_count} failed items`);
                                 this.show_detailed_error(
                                     'Partial Unlink Failure',
                                     `${response.message.successful_count || 0} item(s) unlinked successfully, but ${response.message.failed_count || 0} failed:<br><br>${failedErrors}`,
                                     response.message
                                 );
                             } else {
-                                // Show generic error with details
                                 const errorMsg = response.message?.error || 'Bulk unlink operation failed';
-                                const details = response.message?.details || response.message?.message || '';
-                                this.show_detailed_error('Unlink Failed', errorMsg, response.message, details);
+                                this.log_to_console(`Bulk unlink failed: ${errorMsg}`);
+                                this.show_detailed_error('Unlink Failed', errorMsg, response.message);
                             }
                             
-                            // Log to Frappe error log
                             this.log_to_frappe_error('bulk_coe_unlink_production_items', 'Bulk unlink failed', {
                                 tag_numbers,
                                 selected_items: selectedItems,
@@ -874,17 +882,16 @@ class COEUnlinkPage {
                     },
                     error: (error) => {
                         const errorMsg = 'System error during bulk unlink operation';
+                        this.log_to_console(`AJAX error in bulk unlink: ${errorMsg}`, error);
                         this.show_detailed_error('System Error', errorMsg, { 
                             error: error.message || String(error),
                             tag_numbers 
                         });
-                        // Log to Frappe error log
                         this.log_to_frappe_error('bulk_coe_unlink_production_items', errorMsg, {
                             tag_numbers,
                             selected_items: selectedItems,
                             error: error.message || String(error)
                         });
-                        console.error(error);
                     }
                 });
             }
@@ -941,17 +948,18 @@ class COEUnlinkPage {
     }
 
     show_detailed_error(title, message, details = null, additionalInfo = '') {
+        this.log_to_console(`ERROR: ${title} - ${message}`, details);
+        
         let detailsHtml = '';
         
         if (details) {
-            // Format details as JSON for readability
             try {
                 const formattedDetails = JSON.stringify(details, null, 2)
                     .replace(/\n/g, '<br>')
                     .replace(/ /g, '&nbsp;');
                 detailsHtml = `
                     <div class="mt-3">
-                        <small><strong>Details:</strong></small>
+                        <small><strong>Error Details:</strong></small>
                         <div class="bg-light p-2 mt-1 border rounded" style="font-family: monospace; font-size: 0.85rem; max-height: 200px; overflow-y: auto;">
                             ${formattedDetails}
                         </div>
@@ -960,7 +968,7 @@ class COEUnlinkPage {
             } catch (e) {
                 detailsHtml = `
                     <div class="mt-3">
-                        <small><strong>Details:</strong> ${String(details)}</small>
+                        <small><strong>Error Details:</strong> ${String(details)}</small>
                     </div>
                 `;
             }
@@ -985,7 +993,6 @@ class COEUnlinkPage {
 
         $('#status-display').html(errorHtml);
 
-        // Add copy error details functionality
         $('#copy-error-details').on('click', () => {
             const errorData = {
                 title: title,
@@ -1007,7 +1014,6 @@ class COEUnlinkPage {
             });
         });
 
-        // Add retry functionality
         $('#retry-operation').on('click', () => {
             this.bulk_unlink_items();
         });
@@ -1032,7 +1038,6 @@ class COEUnlinkPage {
     }
 
     add_bulk_to_history(data) {
-        // Add each item individually to history
         if (data.unlinked_items && data.unlinked_items.length > 0) {
             data.unlinked_items.forEach(item => {
                 const history_item = `
@@ -1051,7 +1056,6 @@ class COEUnlinkPage {
                 $('#unlink-history').prepend(history_item);
             });
 
-            // Remove loading state if present
             $('#unlink-history .text-center').remove();
         }
     }
@@ -1076,7 +1080,6 @@ class COEUnlinkPage {
                             <i class="fa fa-exclamation-triangle"></i> ${errorMsg}
                         </div>
                     `);
-                    // Log to Frappe error log
                     this.log_to_frappe_error('get_recent_unlink_history', errorMsg, {
                         response: response.message
                     });
@@ -1089,11 +1092,9 @@ class COEUnlinkPage {
                         <i class="fa fa-exclamation-triangle"></i> ${errorMsg}
                     </div>
                 `);
-                // Log to Frappe error log
                 this.log_to_frappe_error('get_recent_unlink_history', errorMsg, {
                     error: error.message || String(error)
                 });
-                console.error(error);
             }
         });
     }
@@ -1132,13 +1133,13 @@ class COEUnlinkPage {
         $('#unlink-history').html(history_html);
     }
 
-    // Enhanced RFID Scanner Methods for Multi-Scan
+    // RFID Scanner Methods
     handleRFIDScan = (event) => {
         if (!this.rfidScannerActive) return;
 
         // Prevent default behavior for scanner input
         if (document.activeElement && document.activeElement.id === 'rfid-input') {
-            return; // Let manual input work normally
+            return;
         }
 
         // Check for comma (scanner might send comma as separator)
@@ -1179,7 +1180,7 @@ class COEUnlinkPage {
             if (this.scanBuffer.trim()) {
                 this.processScannedTag();
             }
-        }, 300); // 300ms pause indicates end of tag
+        }, 300);
     }
 
     processScannedTag() {
@@ -1202,8 +1203,8 @@ class COEUnlinkPage {
         // Clear buffer
         this.scanBuffer = '';
         
-        // Auto-check if we have enough tags or if this is likely the last one
-        if (tagCount >= 5) { // Optional: auto-check after 5 tags
+        // Auto-check if we have enough tags
+        if (tagCount >= 5) {
             setTimeout(() => {
                 this.check_tags();
             }, 1000);
@@ -1225,7 +1226,7 @@ class COEUnlinkPage {
             this.scanBuffer = '';
             document.addEventListener('keydown', this.handleRFIDScan);
             this.updateScannerStatus('RFID Scanner: Active - Ready for multi-scan (comma separated)');
-            console.log('RFID Multi-Scanner activated');
+            this.log_to_console('RFID Multi-Scanner activated');
         }
     }
 
@@ -1239,7 +1240,7 @@ class COEUnlinkPage {
             }
             document.removeEventListener('keydown', this.handleRFIDScan);
             this.updateScannerStatus('RFID Scanner: Inactive (Multi-scan enabled)');
-            console.log('RFID Scanner deactivated');
+            this.log_to_console('RFID Scanner deactivated');
         }
     }
 
@@ -1258,23 +1259,49 @@ class COEUnlinkPage {
         }
     }
 
-    // Utility method to log errors to Frappe
+    // Console logging utility
+    log_to_console(message, data = null) {
+        const timestamp = new Date().toISOString().split('T')[1].split('.')[0];
+        const logEntry = `[${timestamp}] ${message}`;
+        
+        console.log(logEntry, data || '');
+        
+        // Also log to debug panel if visible
+        if ($('#debug-panel').is(':visible')) {
+            let debugHtml = `<div style="border-bottom: 1px solid #dee2e6; padding: 2px 0;">
+                <span style="color: #6c757d;">${timestamp}</span> ${message}`;
+            
+            if (data) {
+                try {
+                    debugHtml += `<pre style="margin: 5px 0 0 10px; font-size: 11px; color: #495057;">${JSON.stringify(data, null, 2)}</pre>`;
+                } catch (e) {
+                    debugHtml += `<div style="margin: 5px 0 0 10px; font-size: 11px; color: #dc3545;">${String(data)}</div>`;
+                }
+            }
+            
+            debugHtml += `</div>`;
+            
+            $('#debug-log').append(debugHtml);
+            $('#debug-log').scrollTop($('#debug-log')[0].scrollHeight);
+        }
+    }
+
+    // Frappe error logging
     log_to_frappe_error(method_name, error_message, context = {}) {
         try {
-            // Create a detailed error object
             const error_context = {
                 method: method_name,
                 error: error_message,
                 page: 'coe-unlink',
                 user: frappe.session.user,
                 timestamp: new Date().toISOString(),
+                browser: navigator.userAgent,
+                url: window.location.href,
                 ...context
             };
 
-            // Log to console for debugging
-            console.error(`COE Unlink Error [${method_name}]:`, error_message, error_context);
+            this.log_to_console(`Logging to Frappe error log: ${method_name} - ${error_message}`, error_context);
 
-            // Log to Frappe error log via AJAX call
             frappe.call({
                 method: 'frappe.utils.logger.error_log',
                 args: {
@@ -1284,15 +1311,14 @@ class COEUnlinkPage {
                     context: JSON.stringify(error_context, null, 2),
                     traceback: JSON.stringify(error_context, null, 2)
                 },
-                async: true, // Don't wait for response
-                silent: true // Don't show loading indicator
+                async: true,
+                silent: true
             }).catch(e => {
-                // Fallback if error logging fails
-                console.error('Failed to log error to Frappe:', e);
+                this.log_to_console('Failed to log error to Frappe:', e);
             });
 
         } catch (logging_error) {
-            console.error('Error while trying to log error:', logging_error);
+            this.log_to_console('Error while trying to log error:', logging_error);
         }
     }
 }
