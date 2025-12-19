@@ -12,15 +12,12 @@ frappe.pages['coe-unlink'].on_page_load = function(wrapper) {
 class COEUnlinkPage {
     constructor(page) {
         this.page = page;
-        this.current_tags = []; // Changed to array for multiple tags
-        this.selected_items = []; // Store selected production items
+        this.current_tag = null;
 
         // RFID Scanner properties
         this.rfidScannerActive = false;
         this.scannedRfidData = '';
         this.isScanning = false;
-        this.scanBuffer = '';
-        this.scanTimeout = null;
 
         this.setup_page();
     }
@@ -43,7 +40,7 @@ class COEUnlinkPage {
                 <!-- Header Section -->
                 <div class="page-header">
                     <h2><i class="fa fa-unlink"></i> COE Production Item Unlink</h2>
-                    <p>Scan or enter RFID tag numbers (comma separated) to unlink multiple production items</p>
+                    <p>Scan or enter RFID tag number to unlink production items</p>
                 </div>
 
                 <!-- RFID Input Section -->
@@ -51,7 +48,7 @@ class COEUnlinkPage {
                     <div class="card-body">
                         <div class="form-group">
                             <label for="rfid-input" class="form-label">
-                                <i class="fa fa-tags"></i> RFID Tag Numbers (Comma Separated)
+                                <i class="fa fa-tags"></i> RFID Tag Number
                             </label>
                             <!-- RFID Input Field -->
                             <div class="input-group input-group-lg mb-3">
@@ -61,57 +58,29 @@ class COEUnlinkPage {
                                 <input type="text"
                                        id="rfid-input"
                                        class="form-control"
-                                       placeholder="Scan multiple RFID tags separated by commas or type manually..."
+                                       placeholder="Scan RFID tag or type manually..."
                                        autocomplete="off">
-                                <button class="btn btn-outline-secondary" type="button" id="clear-input-btn" title="Clear all">
-                                    <i class="fa fa-times"></i>
-                                </button>
                             </div>
 
                             <!-- Scanner Status -->
                             <div id="scanner-status" class="mb-3 text-center">
-                                <small class="text-muted">RFID Scanner: Inactive (Multi-scan enabled)</small>
+                                <small class="text-muted">RFID Scanner: Inactive</small>
                             </div>
 
                             <!-- Action Buttons -->
-                            <div class="d-flex gap-3 justify-content-center mb-3 flex-wrap">
+                            <div class="d-flex gap-3 justify-content-center mb-3">
                                 <button class="btn btn-success btn-lg" id="activate-scanner-btn">
                                     <i class="fa fa-radio-handheld"></i> Activate Scanner
                                 </button>
-                                <button class="btn btn-primary btn-lg" id="check-tags-btn">
-                                    <i class="fa fa-search"></i> Check Tags
+                                <button class="btn btn-primary btn-lg" id="check-tag-btn">
+                                    <i class="fa fa-search"></i> Check Tag
                                 </button>
-                                <button class="btn btn-info btn-lg" id="clear-selection-btn">
-                                    <i class="fa fa-eraser"></i> Clear Selection
-                                </button>
-                            </div>
-
-                            <!-- Stats -->
-                            <div class="row text-center mb-3" id="scan-stats" style="display: none;">
-                                <div class="col-md-4">
-                                    <div class="stat-box">
-                                        <h4><span id="total-tags">0</span></h4>
-                                        <small>Total Tags</small>
-                                    </div>
-                                </div>
-                                <div class="col-md-4">
-                                    <div class="stat-box">
-                                        <h4><span id="valid-tags">0</span></h4>
-                                        <small>Valid Tags</small>
-                                    </div>
-                                </div>
-                                <div class="col-md-4">
-                                    <div class="stat-box">
-                                        <h4><span id="selected-items">0</span></h4>
-                                        <small>Selected Items</small>
-                                    </div>
-                                </div>
                             </div>
 
                             <!-- Help Text -->
                             <small class="form-text text-muted text-center d-block">
                                 <i class="fa fa-info-circle"></i>
-                                Activate scanner and scan RFID tags, or manually enter tag numbers separated by commas
+                                Activate scanner and scan RFID tag, or manually enter the tag number
                             </small>
                         </div>
                     </div>
@@ -120,28 +89,19 @@ class COEUnlinkPage {
                 <!-- Status Display -->
                 <div id="status-display" class="status-section"></div>
 
-                <!-- Production Items List -->
-                <div id="items-list" class="items-list-section" style="display: none;">
+                <!-- Production Item Info -->
+                <div id="item-info" class="item-info-section" style="display: none;">
                     <div class="card">
-                        <div class="card-header bg-info text-white d-flex justify-content-between align-items-center">
-                            <h5><i class="fa fa-list"></i> Production Items Found</h5>
-                            <div>
-                                <span class="badge badge-light" id="selected-count">0 selected</span>
-                                <button class="btn btn-sm btn-light ms-2" id="select-all-btn">
-                                    <i class="fa fa-check-square"></i> Select All
-                                </button>
-                                <button class="btn btn-sm btn-light ms-1" id="deselect-all-btn">
-                                    <i class="fa fa-square"></i> Deselect All
-                                </button>
-                            </div>
+                        <div class="card-header bg-info text-white">
+                            <h5><i class="fa fa-info-circle"></i> Production Item Information</h5>
                         </div>
                         <div class="card-body">
-                            <div id="items-container" class="items-container"></div>
+                            <div id="item-details"></div>
                             <div class="action-buttons mt-4 text-center">
-                                <button class="btn btn-danger btn-lg me-3" id="bulk-unlink-btn" disabled>
-                                    <i class="fa fa-unlink"></i> Unlink Selected Items (<span id="unlink-count">0</span>)
+                                <button class="btn btn-danger btn-lg me-3" id="unlink-btn">
+                                    <i class="fa fa-unlink"></i> Unlink Production Item
                                 </button>
-                                <button class="btn btn-secondary btn-lg" id="cancel-bulk-btn">
+                                <button class="btn btn-secondary btn-lg" id="cancel-btn">
                                     <i class="fa fa-times"></i> Cancel
                                 </button>
                             </div>
@@ -169,7 +129,7 @@ class COEUnlinkPage {
 
             <style>
                 .coe-unlink-container {
-                    max-width: 1400px;
+                    max-width: 1200px;
                     margin: 0 auto;
                     padding: 20px;
                 }
@@ -196,61 +156,6 @@ class COEUnlinkPage {
                 .input-group-lg .form-control {
                     font-size: 1.2rem;
                     padding: 15px;
-                }
-
-                /* Stats styling */
-                .stat-box {
-                    background: #f8f9fa;
-                    padding: 10px;
-                    border-radius: 8px;
-                    border: 1px solid #dee2e6;
-                }
-
-                .stat-box h4 {
-                    margin: 0;
-                    color: #96BE38;
-                    font-weight: bold;
-                }
-
-                /* Items list styling */
-                .items-container {
-                    max-height: 400px;
-                    overflow-y: auto;
-                    border: 1px solid #dee2e6;
-                    border-radius: 8px;
-                    padding: 10px;
-                }
-
-                .item-card {
-                    padding: 15px;
-                    margin-bottom: 10px;
-                    border: 2px solid #dee2e6;
-                    border-radius: 8px;
-                    background: #f8f9fa;
-                    transition: all 0.2s ease;
-                    cursor: pointer;
-                }
-
-                .item-card:hover {
-                    border-color: #96BE38;
-                    background: #f0fff4;
-                }
-
-                .item-card.selected {
-                    border-color: #dc3545;
-                    background: #fff5f5;
-                }
-
-                .item-checkbox {
-                    margin-right: 10px;
-                }
-
-                .item-info {
-                    flex: 1;
-                }
-
-                .item-actions {
-                    margin-left: 10px;
                 }
 
                 /* Button styling */
@@ -280,7 +185,7 @@ class COEUnlinkPage {
                     color: #6c757d !important;
                 }
 
-                .items-list-section .card {
+                .item-info-section .card {
                     box-shadow: 0 4px 8px rgba(0, 0, 0, 0.1);
                     border-left: 5px solid #17a2b8;
                 }
@@ -368,10 +273,6 @@ class COEUnlinkPage {
                         font-size: 1rem;
                         padding: 12px;
                     }
-
-                    .items-container {
-                        max-height: 300px;
-                    }
                 }
             </style>
         `;
@@ -386,38 +287,20 @@ class COEUnlinkPage {
         $('#rfid-input').on('keypress', function(e) {
             if (e.which === 13) { // Enter key
                 e.preventDefault();
-                self.check_tags();
+                self.check_tag();
             }
         });
 
-        $('#check-tags-btn').on('click', function() {
-            self.check_tags();
-        });
-
-        $('#clear-input-btn').on('click', function() {
-            $('#rfid-input').val('').focus();
-            self.updateStats(0, 0, 0);
-        });
-
-        // Selection buttons
-        $('#select-all-btn').on('click', function() {
-            self.selectAllItems(true);
-        });
-
-        $('#deselect-all-btn').on('click', function() {
-            self.selectAllItems(false);
-        });
-
-        $('#clear-selection-btn').on('click', function() {
-            self.clearSelection();
+        $('#check-tag-btn').on('click', function() {
+            self.check_tag();
         });
 
         // Action buttons
-        $('#bulk-unlink-btn').on('click', function() {
-            self.bulk_unlink_items();
+        $('#unlink-btn').on('click', function() {
+            self.unlink_production_item();
         });
 
-        $('#cancel-bulk-btn').on('click', function() {
+        $('#cancel-btn').on('click', function() {
             self.reset_form();
         });
 
@@ -446,11 +329,6 @@ class COEUnlinkPage {
 
         // Keyboard shortcuts
         $(document).on('keydown', function(e) {
-            // Ctrl+A to select all items when list is visible
-            if (e.ctrlKey && e.key === 'a' && $('#items-list').is(':visible')) {
-                e.preventDefault();
-                self.selectAllItems(true);
-            }
             // F5 to focus RFID input
             if (e.which === 116) { // F5
                 e.preventDefault();
@@ -463,256 +341,95 @@ class COEUnlinkPage {
         });
     }
 
-    check_tags() {
-        const tag_input = $('#rfid-input').val().trim();
+    check_tag() {
+        const tag_number = $('#rfid-input').val().trim();
 
-        if (!tag_input) {
-            this.show_error('Please enter tag numbers');
+        if (!tag_number) {
+            this.show_error('Please enter a tag number');
             return;
         }
 
-        // Split by commas and clean up
-        const tag_numbers = tag_input.split(',')
-            .map(tag => tag.trim())
-            .filter(tag => tag.length > 0);
+        this.show_loading('Checking tag status...');
 
-        if (tag_numbers.length === 0) {
-            this.show_error('No valid tag numbers found');
-            return;
-        }
-
-        this.current_tags = tag_numbers;
-        this.show_loading(`Checking ${tag_numbers.length} tag(s)...`);
-
-        // Update stats
-        this.updateStats(tag_numbers.length, 0, 0);
-
-        // Check all tags
-        this.check_multiple_tags(tag_numbers);
-    }
-
-    check_multiple_tags(tag_numbers) {
-        const self = this;
-        this.selected_items = [];
-        
-        // Clear previous items
-        $('#items-container').empty();
-        $('#items-list').hide();
-
-        // Check each tag
-        let completed = 0;
-        let validTags = 0;
-        const totalTags = tag_numbers.length;
-
-        tag_numbers.forEach(tag_number => {
-            frappe.call({
-                method: 'trackerx_live.trackerx_live.api.coe_unlink.get_production_item_info',
-                args: { tag_number: tag_number },
-                callback: (response) => {
-                    completed++;
-                    
-                    if (response.message?.success) {
-                        validTags++;
-                        const item = response.message.production_item;
-                        item.tag_number = tag_number;
-                        self.selected_items.push(item);
-                        
-                        // Add item to display
-                        self.add_item_to_list(item, tag_number);
-                    } else {
-                        // Add invalid tag to display
-                        self.add_invalid_tag_to_list(tag_number, response.message?.error);
-                    }
-
-                    // Update stats
-                    self.updateStats(totalTags, validTags, self.selected_items.length);
-
-                    // When all tags are processed
-                    if (completed === totalTags) {
-                        if (validTags > 0) {
-                            $('#items-list').slideDown();
-                            self.updateBulkUnlinkButton();
-                            self.show_success(`${validTags} of ${totalTags} tags found and valid`);
-                        } else {
-                            self.show_error('No valid tags found');
-                        }
-                    }
-                },
-                error: (error) => {
-                    completed++;
-                    self.add_invalid_tag_to_list(tag_number, 'System error');
-                    self.updateStats(totalTags, validTags, self.selected_items.length);
-                    
-                    if (completed === totalTags && validTags === 0) {
-                        self.show_error('Failed to check tags');
-                    }
+        frappe.call({
+            method: 'trackerx_live.trackerx_live.api.coe_unlink.get_production_item_info',
+            args: { tag_number: tag_number },
+            callback: (response) => {
+                if (response.message?.success) {
+                    this.show_production_item_info(response.message);
+                } else {
+                    this.show_error(response.message?.error || 'Failed to check tag');
                 }
-            });
-        });
-    }
-
-    add_item_to_list(item, tag_number) {
-        const item_html = `
-            <div class="item-card" data-tag="${tag_number}">
-                <div class="d-flex align-items-center">
-                    <input type="checkbox" class="item-checkbox" data-tag="${tag_number}" checked>
-                    <div class="item-info">
-                        <div class="d-flex justify-content-between">
-                            <div>
-                                <strong>${item.production_item_number || '-'}</strong>
-                                <span class="badge badge-success ms-2">ACTIVE</span>
-                            </div>
-                            <small class="text-muted">Tag: ${tag_number}</small>
-                        </div>
-                        <div class="row mt-2">
-                            <div class="col-md-4">
-                                <small><strong>Component:</strong> ${item.component || '-'}</small>
-                            </div>
-                            <div class="col-md-4">
-                                <small><strong>Size:</strong> ${item.size || '-'}</small>
-                            </div>
-                            <div class="col-md-4">
-                                <small><strong>Status:</strong> ${item.status || '-'}</small>
-                            </div>
-                        </div>
-                        <div class="row mt-1">
-                            <div class="col-md-6">
-                                <small><strong>Tracking Order:</strong> ${item.tracking_order || '-'}</small>
-                            </div>
-                            <div class="col-md-6">
-                                <small><strong>Operation:</strong> ${item.current_operation || '-'}</small>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </div>
-        `;
-
-        $('#items-container').append(item_html);
-
-        // Bind checkbox event
-        $(`.item-checkbox[data-tag="${tag_number}"]`).on('change', (e) => {
-            const isChecked = $(e.target).is(':checked');
-            const tag = $(e.target).data('tag');
-            this.toggleItemSelection(tag, isChecked);
-        });
-
-        // Toggle selection on card click
-        $(`.item-card[data-tag="${tag_number}"]`).on('click', (e) => {
-            if (!$(e.target).is('input') && !$(e.target).is('a')) {
-                const checkbox = $(`.item-checkbox[data-tag="${tag_number}"]`);
-                const isChecked = !checkbox.is(':checked');
-                checkbox.prop('checked', isChecked).trigger('change');
+            },
+            error: (error) => {
+                this.show_error('System error occurred');
+                console.error(error);
             }
         });
     }
 
-    add_invalid_tag_to_list(tag_number, error) {
-        const item_html = `
-            <div class="item-card" style="opacity: 0.7;">
-                <div class="d-flex align-items-center">
-                    <input type="checkbox" class="item-checkbox" disabled style="opacity: 0.5;">
-                    <div class="item-info">
-                        <div class="d-flex justify-content-between">
-                            <div>
-                                <strong class="text-muted">INVALID TAG</strong>
-                                <span class="badge badge-danger ms-2">NOT FOUND</span>
-                            </div>
-                            <small class="text-muted">Tag: ${tag_number}</small>
-                        </div>
-                        <div class="mt-2">
-                            <small class="text-danger"><i class="fa fa-exclamation-triangle"></i> ${error || 'Tag not found or inactive'}</small>
-                        </div>
-                    </div>
+    show_production_item_info(data) {
+        const item = data.production_item;
+
+        $('#status-display').html(`
+            <div class="alert alert-success">
+                <i class="fa fa-check-circle"></i> Tag found and active!
+            </div>
+        `);
+
+        const details_html = `
+            <div class="row">
+                <div class="col-md-6">
+                    <table class="table table-borderless">
+                        <tr><td><strong>Item Number:</strong></td><td>${item.production_item_number || '-'}</td></tr>
+                        <tr><td><strong>Tracking Order:</strong></td><td>${item.tracking_order || '-'}</td></tr>
+                        <tr><td><strong>Component:</strong></td><td>${item.component || '-'}</td></tr>
+                        <tr><td><strong>Size:</strong></td><td>${item.size || '-'}</td></tr>
+                        <tr><td><strong>Quantity:</strong></td><td>${item.quantity || '-'}</td></tr>
+                    </table>
+                </div>
+                <div class="col-md-6">
+                    <table class="table table-borderless">
+                        <tr><td><strong>Current Status:</strong></td><td><span class="badge badge-info">${item.status || '-'}</span></td></tr>
+                        <tr><td><strong>Current Operation:</strong></td><td>${item.current_operation || '-'}</td></tr>
+                        <tr><td><strong>Next Operation:</strong></td><td>${item.next_operation || '-'}</td></tr>
+                        <tr><td><strong>Workstation:</strong></td><td>${item.current_workstation || '-'}</td></tr>
+                        <tr><td><strong>Device ID:</strong></td><td>${item.device_id || '-'}</td></tr>
+                    </table>
                 </div>
             </div>
         `;
 
-        $('#items-container').append(item_html);
+        $('#item-details').html(details_html);
+        $('#item-info').slideDown();
+
+        this.current_tag = data.tag_number;
     }
 
-    toggleItemSelection(tag, isSelected) {
-        // Find the item in selected_items and update its selected state
-        const itemIndex = this.selected_items.findIndex(item => item.tag_number === tag);
-        if (itemIndex > -1) {
-            this.selected_items[itemIndex].selected = isSelected;
-            
-            // Update card appearance
-            $(`.item-card[data-tag="${tag}"]`).toggleClass('selected', isSelected);
-            
-            // Update stats and button
-            const selectedCount = this.selected_items.filter(item => item.selected).length;
-            this.updateSelectedCount(selectedCount);
-            this.updateBulkUnlinkButton();
-        }
-    }
-
-    selectAllItems(select) {
-        $('.item-checkbox:not(:disabled)').prop('checked', select).trigger('change');
-    }
-
-    updateSelectedCount(count) {
-        $('#selected-count').text(`${count} selected`);
-        $('#unlink-count').text(count);
-    }
-
-    updateBulkUnlinkButton() {
-        const selectedCount = this.selected_items.filter(item => item.selected).length;
-        const btn = $('#bulk-unlink-btn');
-        const countSpan = $('#unlink-count');
-        
-        countSpan.text(selectedCount);
-        
-        if (selectedCount > 0) {
-            btn.prop('disabled', false);
-        } else {
-            btn.prop('disabled', true);
-        }
-    }
-
-    updateStats(total, valid, selected) {
-        $('#total-tags').text(total);
-        $('#valid-tags').text(valid);
-        $('#selected-items').text(selected);
-        
-        if (total > 0) {
-            $('#scan-stats').show();
-        } else {
-            $('#scan-stats').hide();
-        }
-    }
-
-    bulk_unlink_items() {
-        const selectedItems = this.selected_items.filter(item => item.selected);
-        
-        if (selectedItems.length === 0) {
-            this.show_error('No items selected for unlinking');
+    unlink_production_item() {
+        if (!this.current_tag) {
+            this.show_error('No tag selected');
             return;
         }
 
-        const tag_numbers = selectedItems.map(item => item.tag_number);
-        const item_numbers = selectedItems.map(item => item.production_item_number || item.id).join(', ');
-        
         frappe.confirm(
-            `Are you sure you want to unlink ${selectedItems.length} production item(s)?<br>
-            Items: ${item_numbers}<br><br>
-            This action cannot be undone.`,
+            'Are you sure you want to unlink this production item? This action cannot be undone.',
             () => {
-                this.show_loading(`Unlinking ${selectedItems.length} item(s)...`);
+                this.show_loading('Unlinking production item...');
 
                 frappe.call({
-                    method: 'trackerx_live.trackerx_live.api.coe_unlink.bulk_coe_unlink_production_items',
-                    args: { tag_numbers: tag_numbers },
+                    method: 'trackerx_live.trackerx_live.api.coe_unlink.coe_unlink_production_item',
+                    args: { tag_number: this.current_tag },
                     callback: (response) => {
                         if (response.message?.success) {
-                            this.show_bulk_success_result(response.message, selectedItems.length);
-                            this.add_bulk_to_history(response.message);
+                            this.show_success_result(response.message);
+                            this.add_to_history(response.message);
                         } else {
-                            this.show_error(response.message?.error || 'Bulk unlink operation failed');
+                            this.show_error(response.message?.error || 'Unlink operation failed');
                         }
                     },
                     error: (error) => {
-                        this.show_error('System error during bulk unlink operation');
+                        this.show_error('System error during unlink operation');
                         console.error(error);
                     }
                 });
@@ -720,43 +437,28 @@ class COEUnlinkPage {
         );
     }
 
-    show_bulk_success_result(data, count) {
+    show_success_result(data) {
         $('#status-display').html(`
             <div class="alert alert-success">
-                <h5><i class="fa fa-check-circle"></i> Bulk Unlink Successful!</h5>
-                <p><strong>${count} item(s) unlinked successfully</strong></p>
+                <h5><i class="fa fa-check-circle"></i> Unlink Successful!</h5>
+                <p><strong>Production Item:</strong> ${data.production_item.number || data.production_item.id}</p>
+                <p><strong>Component:</strong> ${data.production_item.component || '-'}</p>
                 <p><strong>Time:</strong> ${frappe.datetime.str_to_user(data.timestamp)}</p>
-                <div class="mt-3">
-                    <strong>Unlinked Items:</strong>
-                    <ul class="mt-2">
-                        ${data.unlinked_items.map(item => 
-                            `<li>${item.production_item_number || item.id} - ${item.component || ''} (Tag: ${item.tag_number})</li>`
-                        ).join('')}
-                    </ul>
-                </div>
             </div>
         `);
 
-        $('#items-list').slideUp();
+        $('#item-info').slideUp();
 
-        // Auto-reset after 5 seconds
+        // Auto-reset after 3 seconds
         setTimeout(() => {
             this.reset_form();
-        }, 5000);
+        }, 3000);
     }
 
     show_loading(message) {
         $('#status-display').html(`
             <div class="alert alert-info">
                 <i class="fa fa-spinner fa-spin"></i> ${message}
-            </div>
-        `);
-    }
-
-    show_success(message) {
-        $('#status-display').html(`
-            <div class="alert alert-success">
-                <i class="fa fa-check-circle"></i> ${message}
             </div>
         `);
     }
@@ -769,36 +471,27 @@ class COEUnlinkPage {
         `);
     }
 
-    clearSelection() {
-        $('#rfid-input').val('').focus();
-        $('#items-list').hide();
-        $('#status-display').empty();
-        this.current_tags = [];
-        this.selected_items = [];
-        this.updateStats(0, 0, 0);
-    }
-
     reset_form() {
-        this.clearSelection();
-        
+        $('#rfid-input').val('').focus();
+        $('#item-info').hide();
+        $('#status-display').empty();
+        this.current_tag = null;
+
         // Reactivate scanner for next scan
         setTimeout(() => {
             this.activateRFIDScanner();
         }, 500);
     }
 
-    add_bulk_to_history(data) {
+    add_to_history(data) {
         // Add to local history display at the top
         const history_item = `
             <div class="history-item">
                 <div>
-                    <span class="badge badge-success">BULK UNLINK</span>
-                    <strong>${data.unlinked_items.length} items</strong>
-                    <small class="text-muted ms-2">
-                        ${data.unlinked_items.map(item => 
-                            item.production_item_number || item.id
-                        ).join(', ')}
-                    </small>
+                    <span class="badge badge-success">UNLINKED</span>
+                    <strong>${data.production_item.number || data.production_item.id}</strong>
+                    ${data.production_item.component ? ' - ' + data.production_item.component : ''}
+                    ${data.production_item.size ? ' (Size: ' + data.production_item.size + ')' : ''}
                 </div>
                 <small class="text-muted">${frappe.datetime.str_to_user(data.timestamp)}</small>
             </div>
@@ -857,14 +550,11 @@ class COEUnlinkPage {
             history_html += `
                 <div class="history-item">
                     <div>
-                        <span class="badge ${item.bulk_unlink ? 'badge-primary' : 'badge-secondary'}">
-                            ${item.bulk_unlink ? 'BULK' : 'SINGLE'}
-                        </span>
+                        <span class="badge badge-secondary">UNLINKED</span>
                         <strong>${item.production_item_number || '-'}</strong>
                         ${item.component ? ' - ' + item.component : ''}
                         ${item.size ? ' (Size: ' + item.size + ')' : ''}
                         ${item.tracking_order ? ' [Order: ' + item.tracking_order + ']' : ''}
-                        ${item.count > 1 ? ` <span class="badge badge-info">+${item.count - 1} more</span>` : ''}
                     </div>
                     <div class="text-end">
                         <small class="text-muted">
@@ -879,7 +569,7 @@ class COEUnlinkPage {
         $('#unlink-history').html(history_html);
     }
 
-    // Enhanced RFID Scanner Methods for Multi-Scan
+    // RFID Scanner Methods
     handleRFIDScan = (event) => {
         if (!this.rfidScannerActive) return;
 
@@ -888,23 +578,13 @@ class COEUnlinkPage {
             return; // Let manual input work normally
         }
 
-        // Check for comma (scanner might send comma as separator)
-        if (event.key === ',' || event.keyCode === 188) {
-            event.preventDefault();
-            this.processScannedTag();
-            return;
-        }
-
-        // Enter key = end of RFID scan session
+        // Enter key = end of RFID scan
         if (event.keyCode === 13 || event.key === 'Enter') {
             event.preventDefault();
-            if (this.scanBuffer.trim()) {
-                this.processScannedTag();
+            if (this.scannedRfidData.trim()) {
+                this.processScannedRFID(this.scannedRfidData.trim());
             }
-            // Auto-focus input field after scanning
-            setTimeout(() => {
-                $('#rfid-input').focus();
-            }, 100);
+            this.scannedRfidData = '';
             return;
         }
 
@@ -913,48 +593,8 @@ class COEUnlinkPage {
             return;
         }
 
-        // Add to buffer
-        this.scanBuffer += event.key;
-        
-        // Clear previous timeout
-        if (this.scanTimeout) {
-            clearTimeout(this.scanTimeout);
-        }
-        
-        // Set timeout to process tag if there's a pause (for scanners that don't send separator)
-        this.scanTimeout = setTimeout(() => {
-            if (this.scanBuffer.trim()) {
-                this.processScannedTag();
-            }
-        }, 300); // 300ms pause indicates end of tag
-    }
-
-    processScannedTag() {
-        if (!this.scanBuffer.trim()) return;
-
-        const currentInput = $('#rfid-input').val().trim();
-        const newTag = this.scanBuffer.trim();
-        
-        // Update input field
-        if (currentInput) {
-            $('#rfid-input').val(currentInput + ', ' + newTag);
-        } else {
-            $('#rfid-input').val(newTag);
-        }
-
-        // Show scanning feedback
-        const tagCount = $('#rfid-input').val().split(',').filter(t => t.trim()).length;
-        this.show_success(`Tag scanned! Total tags: ${tagCount}`);
-
-        // Clear buffer
-        this.scanBuffer = '';
-        
-        // Auto-check if we have enough tags or if this is likely the last one
-        if (tagCount >= 5) { // Optional: auto-check after 5 tags
-            setTimeout(() => {
-                this.check_tags();
-            }, 1000);
-        }
+        // Accumulate RFID characters
+        this.scannedRfidData += event.key;
     }
 
     isControlKey(key) {
@@ -966,26 +606,35 @@ class COEUnlinkPage {
         return controlKeys.includes(key);
     }
 
+    processScannedRFID(rfidData) {
+        // Populate the input field
+        $('#rfid-input').val(rfidData);
+
+        // Show scanning feedback
+        this.show_loading('RFID scanned, validating...');
+
+        // Trigger existing validation logic
+        setTimeout(() => {
+            this.check_tag();
+        }, 300);
+    }
+
     activateRFIDScanner() {
         if (!this.rfidScannerActive) {
             this.rfidScannerActive = true;
-            this.scanBuffer = '';
+            this.scannedRfidData = '';
             document.addEventListener('keydown', this.handleRFIDScan);
-            this.updateScannerStatus('RFID Scanner: Active - Ready for multi-scan (comma separated)');
-            console.log('RFID Multi-Scanner activated');
+            this.updateScannerStatus('RFID Scanner: Active - Ready to scan');
+            console.log('RFID Scanner activated');
         }
     }
 
     deactivateRFIDScanner() {
         if (this.rfidScannerActive) {
             this.rfidScannerActive = false;
-            this.scanBuffer = '';
-            if (this.scanTimeout) {
-                clearTimeout(this.scanTimeout);
-                this.scanTimeout = null;
-            }
+            this.scannedRfidData = '';
             document.removeEventListener('keydown', this.handleRFIDScan);
-            this.updateScannerStatus('RFID Scanner: Inactive (Multi-scan enabled)');
+            this.updateScannerStatus('RFID Scanner: Inactive');
             console.log('RFID Scanner deactivated');
         }
     }
