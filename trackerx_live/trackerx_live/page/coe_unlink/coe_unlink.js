@@ -591,11 +591,20 @@ class COEUnlinkPage {
                         self.show_error('No eligible tags found. Only NFC and RFID tags can be unlinked.');
                     }
                 } else {
-                    self.show_error(response.message?.error || 'Failed to validate tags');
+                    const errorMsg = response.message?.error || 'Failed to validate tags';
+                    self.show_error(errorMsg);
+                    // Log to Frappe error log
+                    self.log_to_frappe_error('validate_multiple_tags', errorMsg, { tag_numbers });
                 }
             },
             error: (error) => {
-                this.show_error('System error during tag validation');
+                const errorMsg = 'System error during tag validation';
+                this.show_error(errorMsg);
+                // Log to Frappe error log
+                this.log_to_frappe_error('validate_multiple_tags', errorMsg, { 
+                    tag_numbers, 
+                    error: error.message || String(error) 
+                });
                 console.error(error);
             }
         });
@@ -833,11 +842,25 @@ class COEUnlinkPage {
                             this.show_bulk_success_result(response.message, selectedItems.length);
                             this.add_bulk_to_history(response.message);
                         } else {
-                            this.show_error(response.message?.error || 'Bulk unlink operation failed');
+                            const errorMsg = response.message?.error || 'Bulk unlink operation failed';
+                            this.show_error(errorMsg);
+                            // Log to Frappe error log
+                            this.log_to_frappe_error('bulk_coe_unlink_production_items', errorMsg, {
+                                tag_numbers,
+                                selected_items: selectedItems,
+                                response: response.message
+                            });
                         }
                     },
                     error: (error) => {
-                        this.show_error('System error during bulk unlink operation');
+                        const errorMsg = 'System error during bulk unlink operation';
+                        this.show_error(errorMsg);
+                        // Log to Frappe error log
+                        this.log_to_frappe_error('bulk_coe_unlink_production_items', errorMsg, {
+                            tag_numbers,
+                            selected_items: selectedItems,
+                            error: error.message || String(error)
+                        });
                         console.error(error);
                     }
                 });
@@ -951,19 +974,29 @@ class COEUnlinkPage {
                 if (response.message?.success) {
                     this.render_history(response.message.history);
                 } else {
+                    const errorMsg = response.message?.error || 'Failed to load history';
                     $('#unlink-history').html(`
                         <div class="text-center text-muted">
-                            <i class="fa fa-exclamation-triangle"></i> Failed to load history
+                            <i class="fa fa-exclamation-triangle"></i> ${errorMsg}
                         </div>
                     `);
+                    // Log to Frappe error log
+                    this.log_to_frappe_error('get_recent_unlink_history', errorMsg, {
+                        response: response.message
+                    });
                 }
             },
             error: (error) => {
+                const errorMsg = 'Error loading history';
                 $('#unlink-history').html(`
                     <div class="text-center text-muted">
-                        <i class="fa fa-exclamation-triangle"></i> Error loading history
+                        <i class="fa fa-exclamation-triangle"></i> ${errorMsg}
                     </div>
                 `);
+                // Log to Frappe error log
+                this.log_to_frappe_error('get_recent_unlink_history', errorMsg, {
+                    error: error.message || String(error)
+                });
                 console.error(error);
             }
         });
@@ -1126,6 +1159,44 @@ class COEUnlinkPage {
             $('#scanner-status small').addClass('text-muted');
             $('#activate-scanner-btn').html('<i class="fa fa-radio-handheld"></i> Activate Scanner')
                 .removeClass('btn-danger').addClass('btn-success');
+        }
+    }
+
+    // Utility method to log errors to Frappe
+    log_to_frappe_error(method_name, error_message, context = {}) {
+        try {
+            // Create a detailed error object
+            const error_context = {
+                method: method_name,
+                error: error_message,
+                page: 'coe-unlink',
+                user: frappe.session.user,
+                timestamp: new Date().toISOString(),
+                ...context
+            };
+
+            // Log to console for debugging
+            console.error(`COE Unlink Error [${method_name}]:`, error_message, error_context);
+
+            // Log to Frappe error log via AJAX call
+            frappe.call({
+                method: 'frappe.utils.logger.error_log',
+                args: {
+                    title: `COE Unlink Error - ${method_name}`,
+                    message: error_message,
+                    method: method_name,
+                    context: JSON.stringify(error_context, null, 2),
+                    traceback: JSON.stringify(error_context, null, 2)
+                },
+                async: true, // Don't wait for response
+                silent: true // Don't show loading indicator
+            }).catch(e => {
+                // Fallback if error logging fails
+                console.error('Failed to log error to Frappe:', e);
+            });
+
+        } catch (logging_error) {
+            console.error('Error while trying to log error:', logging_error);
         }
     }
 }
