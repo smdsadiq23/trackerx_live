@@ -592,14 +592,17 @@ class COEUnlinkPage {
                     }
                 } else {
                     const errorMsg = response.message?.error || 'Failed to validate tags';
-                    self.show_error(errorMsg);
+                    self.show_detailed_error('Tag Validation Failed', errorMsg, response.message);
                     // Log to Frappe error log
-                    self.log_to_frappe_error('validate_multiple_tags', errorMsg, { tag_numbers });
+                    self.log_to_frappe_error('validate_multiple_tags', errorMsg, { 
+                        tag_numbers, 
+                        response: response.message 
+                    });
                 }
             },
             error: (error) => {
                 const errorMsg = 'System error during tag validation';
-                this.show_error(errorMsg);
+                this.show_detailed_error('System Error', errorMsg, { error: error.message || String(error) });
                 // Log to Frappe error log
                 this.log_to_frappe_error('validate_multiple_tags', errorMsg, { 
                     tag_numbers, 
@@ -842,10 +845,27 @@ class COEUnlinkPage {
                             this.show_bulk_success_result(response.message, selectedItems.length);
                             this.add_bulk_to_history(response.message);
                         } else {
-                            const errorMsg = response.message?.error || 'Bulk unlink operation failed';
-                            this.show_error(errorMsg);
+                            // Check if there are failed items with specific errors
+                            if (response.message?.failed_items && response.message.failed_items.length > 0) {
+                                // Show detailed error for failed items
+                                const failedErrors = response.message.failed_items
+                                    .map(item => `• Tag ${item.tag_number}: ${item.error}`)
+                                    .join('<br>');
+                                
+                                this.show_detailed_error(
+                                    'Partial Unlink Failure',
+                                    `${response.message.successful_count || 0} item(s) unlinked successfully, but ${response.message.failed_count || 0} failed:<br><br>${failedErrors}`,
+                                    response.message
+                                );
+                            } else {
+                                // Show generic error with details
+                                const errorMsg = response.message?.error || 'Bulk unlink operation failed';
+                                const details = response.message?.details || response.message?.message || '';
+                                this.show_detailed_error('Unlink Failed', errorMsg, response.message, details);
+                            }
+                            
                             // Log to Frappe error log
-                            this.log_to_frappe_error('bulk_coe_unlink_production_items', errorMsg, {
+                            this.log_to_frappe_error('bulk_coe_unlink_production_items', 'Bulk unlink failed', {
                                 tag_numbers,
                                 selected_items: selectedItems,
                                 response: response.message
@@ -854,7 +874,10 @@ class COEUnlinkPage {
                     },
                     error: (error) => {
                         const errorMsg = 'System error during bulk unlink operation';
-                        this.show_error(errorMsg);
+                        this.show_detailed_error('System Error', errorMsg, { 
+                            error: error.message || String(error),
+                            tag_numbers 
+                        });
                         // Log to Frappe error log
                         this.log_to_frappe_error('bulk_coe_unlink_production_items', errorMsg, {
                             tag_numbers,
@@ -915,6 +938,79 @@ class COEUnlinkPage {
                 <i class="fa fa-exclamation-triangle"></i> ${message}
             </div>
         `);
+    }
+
+    show_detailed_error(title, message, details = null, additionalInfo = '') {
+        let detailsHtml = '';
+        
+        if (details) {
+            // Format details as JSON for readability
+            try {
+                const formattedDetails = JSON.stringify(details, null, 2)
+                    .replace(/\n/g, '<br>')
+                    .replace(/ /g, '&nbsp;');
+                detailsHtml = `
+                    <div class="mt-3">
+                        <small><strong>Details:</strong></small>
+                        <div class="bg-light p-2 mt-1 border rounded" style="font-family: monospace; font-size: 0.85rem; max-height: 200px; overflow-y: auto;">
+                            ${formattedDetails}
+                        </div>
+                    </div>
+                `;
+            } catch (e) {
+                detailsHtml = `
+                    <div class="mt-3">
+                        <small><strong>Details:</strong> ${String(details)}</small>
+                    </div>
+                `;
+            }
+        }
+
+        const errorHtml = `
+            <div class="alert alert-danger">
+                <h5><i class="fa fa-exclamation-triangle"></i> ${title}</h5>
+                <p>${message}</p>
+                ${additionalInfo ? `<p>${additionalInfo}</p>` : ''}
+                ${detailsHtml}
+                <div class="mt-3">
+                    <button class="btn btn-sm btn-outline-danger" id="copy-error-details">
+                        <i class="fa fa-copy"></i> Copy Error Details
+                    </button>
+                    <button class="btn btn-sm btn-outline-secondary ms-2" id="retry-operation">
+                        <i class="fa fa-refresh"></i> Retry
+                    </button>
+                </div>
+            </div>
+        `;
+
+        $('#status-display').html(errorHtml);
+
+        // Add copy error details functionality
+        $('#copy-error-details').on('click', () => {
+            const errorData = {
+                title: title,
+                message: message,
+                details: details,
+                timestamp: new Date().toISOString(),
+                user: frappe.session.user
+            };
+            
+            const errorText = JSON.stringify(errorData, null, 2);
+            
+            navigator.clipboard.writeText(errorText).then(() => {
+                frappe.show_alert({
+                    message: 'Error details copied to clipboard',
+                    indicator: 'green'
+                }, 3);
+            }).catch(err => {
+                console.error('Failed to copy error details:', err);
+            });
+        });
+
+        // Add retry functionality
+        $('#retry-operation').on('click', () => {
+            this.bulk_unlink_items();
+        });
     }
 
     clearSelection() {
