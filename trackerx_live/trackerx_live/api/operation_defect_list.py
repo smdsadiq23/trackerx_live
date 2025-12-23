@@ -112,21 +112,24 @@ def get_defects_by_operations(operation_names, page=1, page_size=1000, sort_by="
     
 
 def generate_cache_key(operation_names):
+    # Normalize operation_names to list (same as main function)
+    if isinstance(operation_names, str):
+        try:
+            operation_names = json.loads(operation_names)
+        except json.JSONDecodeError:
+            operation_names = [op.strip() for op in operation_names.split(",") if op.strip()]
+    
     cache_key_data = {
         "operation_names": sorted(operation_names),
-        # "page": int(page),
-        # "page_size": int(page_size),
-        # "sort_by": sort_by,
-        # "sort_order": sort_order,
-        # "search": search or ""
     }
     raw_key = json.dumps(cache_key_data, sort_keys=True)
     cache_key = "defects_by_operation_map_" + hashlib.md5(raw_key.encode()).hexdigest()
-
+    
+    return cache_key  # ← MUST return the key!
 
 @frappe.whitelist()
 def get_defects_by_operations_clear_cache(operation_names):
-    cache_key = generate_cache_key(operation_names=operation_names)
+    cache_key = generate_cache_key(operation_names)  # Now this will work!
     frappe.cache.delete_value(cache_key)
 
 @frappe.whitelist()
