@@ -68,7 +68,7 @@ def create_tracking_order_from_bundle_creation(doc, method=None):
                 name_parts = ["BC", bundle_item.size]
                 if getattr(bundle_item, "shade", None):
                     name_parts.append(bundle_item.shade)
-                    name_parts.append(str(bundle_item.idx))
+                name_parts.append(str(bundle_item.idx))
                 bc_name = "-".join([str(p) for p in name_parts if p])
 
                 bc_row = frappe.new_doc("Tracking Order Bundle Configuration")
