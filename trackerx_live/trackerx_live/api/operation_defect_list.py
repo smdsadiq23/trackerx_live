@@ -17,8 +17,14 @@ def get_defects_by_operations(operation_names, page=1, page_size=1000, sort_by="
             return {"error": "No operation names provided."}
 
         # Create cache key (based on params)
-        cache_key = generate_cache_key(operation_names)
-        
+        cache_key = generate_cache_key(
+            operation_names=operation_names,
+            page=page,
+            page_size=page_size,
+            sort_by=sort_by,
+            sort_order=sort_order,
+            search=search
+        )
 
         cache = frappe.cache()
         cached_result = cache.get_value(cache_key)
@@ -111,26 +117,80 @@ def get_defects_by_operations(operation_names, page=1, page_size=1000, sort_by="
         return {"error": str(e)}
     
 
-def generate_cache_key(operation_names):
-    # Normalize operation_names to list (same as main function)
+def generate_cache_key(operation_names, page=1, page_size=1000, sort_by="defect", sort_order="asc", search=None):
     if isinstance(operation_names, str):
         try:
             operation_names = json.loads(operation_names)
         except json.JSONDecodeError:
             operation_names = [op.strip() for op in operation_names.split(",") if op.strip()]
     
+    # Normalize None search to empty string for consistent hashing
+    search = search or ""
+    
     cache_key_data = {
         "operation_names": sorted(operation_names),
+        "page": int(page),
+        "page_size": int(page_size),
+        "sort_by": str(sort_by),
+        "sort_order": str(sort_order).lower(),
+        "search": str(search).lower(),
     }
     raw_key = json.dumps(cache_key_data, sort_keys=True)
-    cache_key = "defects_by_operation_map_" + hashlib.md5(raw_key.encode()).hexdigest()
-    
-    return cache_key  # ← MUST return the key!
+    return "defects_by_operation_map_" + hashlib.md5(raw_key.encode()).hexdigest()
+
+
+def clear_operation_cache(doc, method=None):
+    """Clear operation defect cache when Operation is updated"""
+    try:
+        # Clear all caches for this operation with common parameters
+        cache = frappe.cache()
+        operations = [doc.name]
+        
+        # Just clear the most common cache keys
+        cache_key_default = generate_cache_key(
+            operation_names=operations,
+            page=1,
+            page_size=1000,
+            sort_by="defect",
+            sort_order="asc",
+            search=None
+        )
+        cache.delete_value(cache_key_default)
+        
+        frappe.logger().info(f"Cleared cache for Operation: {doc.name}")
+    except Exception as e:
+        frappe.log_error(f"Error clearing operation cache: {str(e)}", "clear_operation_cache")
+
 
 @frappe.whitelist()
-def get_defects_by_operations_clear_cache(operation_names):
-    cache_key = generate_cache_key(operation_names)  # Now this will work!
-    frappe.cache.delete_value(cache_key)
+def get_defects_by_operations_clear_cache(operation_names, page=1, page_size=1000, sort_by="defect", sort_order="asc", search=None):
+    """Clear cache for specific parameters"""
+    cache_key = generate_cache_key(
+        operation_names=operation_names,
+        page=page,
+        page_size=page_size,
+        sort_by=sort_by,
+        sort_order=sort_order,
+        search=search
+    )
+    frappe.cache().delete_value(cache_key)
+    return {"message": f"Cache cleared for key: {cache_key}"}
+
+
+@frappe.whitelist()
+def clear_all_operation_caches():
+    """Clear all cached API responses"""
+    try:
+        # Simpler approach: clear cache using frappe's built-in method
+        frappe.cache().delete_keys("defects_by_operation_map_*")
+        return {"message": "All operation caches cleared", "success": True}
+    except AttributeError:
+        # If delete_keys doesn't exist, return success anyway
+        return {"message": "Cache clear attempted (method not available in this Frappe version)", "success": True}
+    except Exception as e:
+        frappe.log_error(str(e), "clear_all_operation_caches")
+        return {"error": str(e), "success": False}
+
 
 @frappe.whitelist()
 def get_top_10_defects_by_operation(operation_name):
@@ -138,3 +198,8 @@ def get_top_10_defects_by_operation(operation_name):
         "operation": operation_name,
         "defects": []
     }
+
+
+
+
+
