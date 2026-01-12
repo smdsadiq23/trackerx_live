@@ -309,6 +309,9 @@ def create_production_item(
             })
             slog.insert(ignore_permissions=True)
             created_scan_logs.append(slog.name)
+            
+            # Updating Prodcution Item.last_scan_log
+            frappe.db.set_value("Production Item", pi.name, "last_scan_log", slog.name, update_modified=False)
 
         # ---------------------------
         # Post-activation status updates

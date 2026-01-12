@@ -140,6 +140,20 @@ def count_tags(tag_numbers, ws_name):
             new_scan_log.production_item_type = production_item_doc.type
             new_scan_log.insert()
 
+            # Only update status if not already "In Production"
+            current_status = frappe.db.get_value("Production Item", production_item_doc.name, "status")
+
+            fields_update = {"last_scan_log": new_scan_log.name}
+            if current_status != "In Production":
+                fields_update["status"] = "In Production"
+
+            frappe.db.set_value(
+                "Production Item",
+                production_item_doc.name,
+                fields_update,
+                update_modified=False
+            )
+
             # NEW: try to complete + unlink if this is the final in-house op
             try:
                 check_and_complete_production_item(

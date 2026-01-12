@@ -101,8 +101,6 @@ def get_item_information(tags, workstation, remarks=None):
                     frappe.throw(
                         f"This Unit/Bundle is rejected by QC at {last_scan_log_doc.current_operation}"
                     )
-
-                
          
                 results.append({
                     "production_item_number": production_item_doc.production_item_number,
