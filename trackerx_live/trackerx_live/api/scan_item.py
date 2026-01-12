@@ -185,6 +185,16 @@ def scan_item(tags, workstation, scan_source="QC", remarks=None):
                 },
                 fields=["name"],
             )
+
+            LOG.info({
+                "event": "cancellation_check",
+                "ts": _now_iso(),
+                "production_item": production_item_name,
+                "operation": operation,
+                "workstation": workstation,
+                "found_logs": existing_logs,
+            })        
+
             for log in existing_logs:
                 frappe.db.set_value(
                     "Item Scan Log",
