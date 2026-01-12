@@ -222,6 +222,25 @@ def scan_item(tags, workstation, scan_source="QC", remarks=None):
             )
             scan_log_doc.insert(ignore_permissions=True)
 
+            # Fetch current status first to avoid unnecessary update
+            current_status = frappe.db.get_value("Production Item", production_item_name, "status")
+
+            fields_to_update = {
+                "last_scan_log": scan_log_doc.name,
+            }
+
+            # Only set status if it's not already "In Production"
+            if current_status != "In Production":
+                fields_to_update["status"] = "In Production"
+
+            # Update atomically
+            frappe.db.set_value(
+                "Production Item",
+                production_item_name,
+                fields_to_update,
+                update_modified=False
+            )            
+
             # ---------- BACKGROUND: create Skip-Adjusted logs if strict flow OFF ----------
             if not int(settings.get("strict_operation_flow", 0)):
                 try:
