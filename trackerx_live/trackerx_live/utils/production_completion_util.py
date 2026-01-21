@@ -59,39 +59,52 @@ def _get_final_inhouse_op_from_work_order(wo_name: str, outsourced_ops: set[str]
     Return the final *in-house* operation for a Work Order route, using Operation Map rows
     where parent = Work Order.name.
 
-    - Build a simple op -> next_operation graph from `Operation Map` child rows.
-    - Ignore any operation / next_operation whose normalized name is in outsourced_ops.
-    - Final in-house ops are nodes that never appear as a non-outsourced `next_operation`.
-    - If multiple, pick the one with the highest sequence_no (defined > None).
+    - The FINAL operation is the one that appears in next_operation but NOT as operation itself.
+    - This represents the terminal node in the operation flow.
+    - Ignore any operation whose normalized name is in outsourced_ops.
+    - If multiple finals, pick the one with the highest associated sequence_no.
     """
     if not wo_name:
         return None
 
     rows = frappe.get_all(
         "Operation Map",
-        filters={"parent": wo_name},
+        filters={"parent": wo_name, "parenttype": "Work Order"},
         fields=["operation", "next_operation", "sequence_no"],
         order_by="sequence_no asc",
     )
     if not rows:
         return None
 
-    ops, next_ops = set(), set()
+    # Collect all operations that have their own row (operation field)
+    all_ops = set()
+    # Collect all operations referenced as next_operation
+    all_next_ops = set()
+    # Map next_operation to its parent row's sequence_no
     seq_map: Dict[str, Optional[int]] = {}
+    
     for r in rows:
         op = r.get("operation")
         nx = r.get("next_operation")
-        if op:
-            seq_map[op] = r.get("sequence_no")
-            if _norm(op) not in outsourced_ops:
-                ops.add(op)
+        seq_no = r.get("sequence_no")
+        
+        if op and _norm(op) not in outsourced_ops:
+            all_ops.add(op)
+        
         if nx and _norm(nx) not in outsourced_ops:
-            next_ops.add(nx)
+            all_next_ops.add(nx)
+            # Associate the next_operation with its parent row's sequence
+            if nx not in seq_map or seq_map[nx] is None or (seq_no is not None and seq_no > seq_map[nx]):
+                seq_map[nx] = seq_no
 
-    finals = list(ops - next_ops)
+    # Final operations = appear in next_operation but NOT as operation
+    # These are true terminal nodes
+    finals = list(all_next_ops - all_ops)
+    
     if not finals:
         return None
 
+    # Sort by sequence_no (highest wins), with None values going first
     finals.sort(key=lambda x: (seq_map.get(x) is None, seq_map.get(x, -1), _norm(x) or x))
     return finals[-1]
 

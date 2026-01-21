@@ -81,6 +81,30 @@ def _parent_pi_of(pi_name: Optional[str]) -> Optional[str]:
         return frappe.db.get_value("Tracking Order Bundle Configuration", bc_name, "parent_production_item")
     except Exception:
         return None
+    
+
+def _parent_pi_of_unlink_link(pi_name: Optional[str]) -> Optional[str]:
+    """
+    If this Production Item was created via Unlink / Link,
+    inherit activation from its source bundle Production Item.
+    """
+    if not pi_name:
+        return None
+
+    row = frappe.db.get_value(
+        "Production Item",
+        pi_name,
+        ["source", "bundle_configuration"],
+        as_dict=True,
+    )
+    if not row or row.get("source") != "Unlink Link":
+        return None
+
+    return frappe.db.get_value(
+        "Tracking Order Bundle Configuration",
+        row.get("bundle_configuration"),
+        "parent_production_item",
+    )
 
 
 def _has_activation_completed_for_parent_bc_of_partial_bundle(pi_name: str) -> bool:
@@ -189,7 +213,15 @@ class SequenceOfOpeationUtil:
 
             # Resolve parent PI if this is a DUT child (so we can inherit Activation/progress)
             parent_pi = _parent_pi_of(pi["name"])
-            pi_names_for_history = [pi["name"]] + ([parent_pi] if parent_pi else [])
+            unlink_parent_pi = _parent_pi_of_unlink_link(pi["name"])
+
+            pi_names_for_history = [pi["name"]]
+
+            if parent_pi:
+                pi_names_for_history.append(parent_pi)
+
+            if unlink_parent_pi and unlink_parent_pi not in pi_names_for_history:
+                pi_names_for_history.append(unlink_parent_pi)
 
             # Determine Operation Map source from settings
             try:

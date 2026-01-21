@@ -42,6 +42,16 @@ def item_pass(scan_log_id, remarks=None):
             },
             update_modified=False,
         )
+
+        # Update Production Item with last_scan_log
+        frappe.db.set_value(
+            "Production Item",
+            scan_log_doc.production_item,
+            "last_scan_log",
+            scan_log_doc.name,
+            update_modified=False,
+        )
+                
         # Optional: if you absolutely must guarantee persistence mid-request
         frappe.db.commit()        
 
