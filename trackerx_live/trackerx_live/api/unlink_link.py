@@ -34,19 +34,11 @@ def _require(val, msg):
 
 
 def _unit_tag_already_used(tag: str) -> bool:
-    # Tag number already exists = already used anywhere
     return frappe.db.exists("Tracking Tag", {"tag_number": tag})
 
 
 def _get_bundle_pi_by_tag(bundle_tag: str) -> dict:
-    """
-    Validate bundle tag and return bundle Production Item
-    """
-    tag_id = frappe.db.get_value(
-        "Tracking Tag",
-        {"tag_number": bundle_tag},
-        "name",
-    )
+    tag_id = frappe.db.get_value("Tracking Tag", {"tag_number": bundle_tag}, "name")
     if not tag_id:
         frappe.throw(_("Invalid bundle tag"))
 
@@ -65,80 +57,26 @@ def _get_bundle_pi_by_tag(bundle_tag: str) -> dict:
             "status",
             "next_operation",
             "next_workstation",
+            "current_operation",
+            "current_workstation",
+            "physical_cell",
+            "production_item_number",
+            "tracking_tag",
         ],
         as_dict=True,
     )
+
     if not pi:
         frappe.throw(_("Invalid or inactive bundle tag"))
 
     if (pi.quantity or 0) <= 1:
         frappe.throw(_("Unlink / Link allowed only for bundle items"))
 
-    is_main = frappe.db.get_value(
-        "Tracking Component",
-        pi.component,
-        "is_main",
-    )
+    is_main = frappe.db.get_value("Tracking Component", pi.component, "is_main")
     if not is_main:
         frappe.throw(_("Unlink / Link allowed only for MAIN bundle"))
 
     return pi
-
-
-def _validate_sop(bundle_pi: dict, workstation: str):
-    ws_info = get_cell_operator_by_ws(workstation)
-    if not ws_info:
-        frappe.throw(_("No operation mapped for workstation {0}").format(workstation))
-
-    ws = ws_info[0]
-
-    verdict: ValidationResult = SequenceOfOpeationUtil.validate_scan(
-        production_item=bundle_pi["name"],
-        operation=ws["operation_name"],
-        workstation=workstation,
-        physical_cell=ws["cell_id"],
-        settings={
-            "strict_operation_flow": int(
-                frappe.get_single("TrackerX Live Settings").strict_operation_flow or 0
-            )
-        },
-    )
-
-    if not verdict.is_allowed:
-        frappe.throw(verdict.message)
-
-
-def _reserve_pi_numbers(tracking_order: str, count: int) -> list[str]:
-    """
-    Reserve Production Item Numbers in sequence.
-
-    Uses:
-      Tracking Order.production_item_series
-      OR fallback to default PI series
-
-    MUST be called inside a DB transaction.
-    """
-
-    if not count or count <= 0:
-        return []
-
-    # 1️⃣ Get number series from Tracking Order
-    series = frappe.db.get_value(
-        "Tracking Order",
-        tracking_order,
-        "production_item_series",
-    )
-
-    # Fallback (safe default)
-    if not series:
-        series = "PI-.YYYY.-.#####"
-
-    reserved = []
-
-    for _ in range(count):
-        reserved.append(make_autoname(series))
-
-    return reserved
 
 
 # ---------------------------------------------------------------------------
@@ -156,7 +94,27 @@ def validate_bundle_unlink_link():
     _require(bundle_tag, _("bundleTag is required"))
 
     bundle_pi = _get_bundle_pi_by_tag(bundle_tag)
-    _validate_sop(bundle_pi, workstation)
+
+    ws_info = get_cell_operator_by_ws(workstation)
+    if not ws_info:
+        frappe.throw(_("No operation mapped for workstation"))
+
+    ws = ws_info[0]
+
+    verdict = SequenceOfOpeationUtil.validate_scan(
+        production_item=bundle_pi["name"],
+        operation=ws["operation_name"],
+        workstation=workstation,
+        physical_cell=ws["cell_id"],
+        settings={
+            "strict_operation_flow": int(
+                frappe.get_single("TrackerX Live Settings").strict_operation_flow or 0
+            )
+        },
+    )
+
+    if not verdict.is_allowed:
+        frappe.throw(verdict.message)
 
     return _success(
         {
@@ -173,7 +131,7 @@ def validate_bundle_unlink_link():
 
 
 # ---------------------------------------------------------------------------
-# API 2️⃣ : VALIDATE UNIT TAG (stateless)
+# API 2️⃣ : VALIDATE UNIT TAG
 # ---------------------------------------------------------------------------
 
 @frappe.whitelist()
@@ -192,10 +150,7 @@ def validate_unit_unlink_link():
     if _unit_tag_already_used(unit_tag):
         frappe.throw(_("Unit tag already used: {0}").format(unit_tag))
 
-    return _success(
-        {"unitTag": unit_tag, "valid": True},
-        _("Unit tag validated"),
-    )
+    return _success({"unitTag": unit_tag, "valid": True}, _("Unit tag validated"))
 
 
 # ---------------------------------------------------------------------------
@@ -217,7 +172,7 @@ def submit_unlink_link():
         frappe.throw(_("unitTags must be a non-empty list"))
 
     # --------------------------------------------------
-    # 1️⃣ Resolve + validate bundle tag → Production Item
+    # 1️⃣ Resolve bundle tag → Production Item
     # --------------------------------------------------
     bundle_tag_id = frappe.db.get_value(
         "Tracking Tag",
@@ -240,7 +195,6 @@ def submit_unlink_link():
     if (bundle_pi.quantity or 0) <= 1:
         frappe.throw(_("Unlink / Link allowed only for bundle items"))
 
-    # MAIN component check
     is_main = frappe.db.get_value(
         "Tracking Component",
         bundle_pi.component,
@@ -249,9 +203,6 @@ def submit_unlink_link():
     if not is_main:
         frappe.throw(_("Unlink / Link allowed only for MAIN bundle"))
 
-    # --------------------------------------------------
-    # 2️⃣ Validate unit tag count
-    # --------------------------------------------------
     if len(unit_tags) != bundle_pi.quantity:
         frappe.throw(
             _("Expected {0} unit tags, got {1}")
@@ -259,7 +210,7 @@ def submit_unlink_link():
         )
 
     # --------------------------------------------------
-    # 3️⃣ SOP validation (bundle-level)
+    # 2️⃣ SOP validation (bundle-level)
     # --------------------------------------------------
     ws_info = get_cell_operator_by_ws(workstation)
     if not ws_info:
@@ -283,7 +234,7 @@ def submit_unlink_link():
         frappe.throw(verdict.message)
 
     # --------------------------------------------------
-    # 4️⃣ HARD unit-tag validation
+    # 3️⃣ HARD unit-tag validation
     # --------------------------------------------------
     seen = set()
     for utag in unit_tags:
@@ -291,173 +242,191 @@ def submit_unlink_link():
             frappe.throw(_("Duplicate unit tag: {0}").format(utag))
         seen.add(utag)
 
-        # unit tag must NOT already exist
         if frappe.db.exists("Tracking Tag", {"tag_number": utag}):
             frappe.throw(_("Unit tag already used: {0}").format(utag))
 
     # --------------------------------------------------
-    # 5️⃣ Reserve Production Item Numbers
+    # 4️⃣ Create CHILD Bundle Configuration (IMPORTANT)
     # --------------------------------------------------
-    reserved_numbers = _reserve_pi_numbers(
-        bundle_pi.tracking_order,
-        len(unit_tags),
+    parent_bc = frappe.get_doc(
+        "Tracking Order Bundle Configuration",
+        bundle_pi.bundle_configuration,
     )
 
-    if not reserved_numbers or len(reserved_numbers) != len(unit_tags):
-        frappe.throw(_("Unable to reserve Production Item numbers"))
+    child_bc = frappe.get_doc({
+        "doctype": "Tracking Order Bundle Configuration",
+        "bc_name": f"{parent_bc.bc_name}-UL-{frappe.generate_hash(length=6)}",
+        "parent": parent_bc.parent,
+        "parenttype": parent_bc.parenttype,
+        "parentfield": parent_bc.parentfield,
+        "size": parent_bc.size,
+        "bundle_quantity": 1,
+        "number_of_bundles": bundle_pi.quantity,
+        "production_type": "Single Unit",
+        "source": "Unlink Link",
+        "work_order": parent_bc.work_order,
+        "sales_order": parent_bc.sales_order,
+        "shade": parent_bc.shade,
+        "parent_bundle_configuration": parent_bc.name,
+        "parent_production_item": bundle_pi.name,
+    })
+    child_bc.insert(ignore_permissions=True)
 
     # --------------------------------------------------
-    # 6️⃣ TRANSACTION START
+    # 5️⃣ Reserve unit PI numbers (bundle-no-1,2,3)
     # --------------------------------------------------
-    frappe.db.begin()
+    unit_pi_numbers = [
+        f"{bundle_pi.production_item_number}-{i}"
+        for i in range(1, bundle_pi.quantity + 1)
+    ]
 
-    try:
-        created_units = []
+    # --------------------------------------------------
+    # 6️⃣ Create UNIT items
+    # --------------------------------------------------
+    created_units = []
 
-        # Get bundle tag details (inherit tag_type)
-        bundle_tag_doc = frappe.get_doc("Tracking Tag", bundle_tag_id)
-        bundle_tag_type = getattr(bundle_tag_doc, "tag_type", None)
+    bundle_tag_doc = frappe.get_doc("Tracking Tag", bundle_tag_id)
+    bundle_tag_type = bundle_tag_doc.tag_type
 
-        for idx, unit_tag in enumerate(unit_tags):
+    for idx, unit_tag in enumerate(unit_tags):
 
-            # ---- Tracking Tag ----
-            unit_tag_doc = frappe.get_doc({
-                "doctype": "Tracking Tag",
-                "tag_number": unit_tag,
-                "tag_type": bundle_tag_type,
-                "activation_source": "Unlink Link",
-                "status": "Active",
-            })
-            unit_tag_doc.insert(ignore_permissions=True)
+        # ---- Tracking Tag ----
+        unit_tag_doc = frappe.get_doc({
+            "doctype": "Tracking Tag",
+            "tag_number": unit_tag,
+            "tag_type": bundle_tag_type,
+            "status": "Active",
+            "activation_source": "Unlink Link",
+        })
+        unit_tag_doc.insert(ignore_permissions=True)
 
-            # ---- Production Item ----
-            pi_doc = frappe.get_doc({
-                "doctype": "Production Item",
+        # ---- Production Item ----
+        pi_doc = frappe.get_doc({
+            "doctype": "Production Item",
+            "production_item_number": unit_pi_numbers[idx],
+            "tracking_tag": unit_tag_doc.name,
+            "tracking_order": bundle_pi.tracking_order,
+            "bundle_configuration": child_bc.name,
+            "component": bundle_pi.component,
+            "quantity": 1,
+            "size": bundle_pi.size,
+            "device_id": bundle_pi.device_id,
+            "type": bundle_pi.type,
+            "status": "In Production",
+            "tracking_status": "Active",
+            "source": "Unlink Link",
+            "current_operation": bundle_pi.current_operation,
+            "current_workstation": bundle_pi.current_workstation,
+            "next_operation": bundle_pi.next_operation,
+            "next_workstation": bundle_pi.next_workstation,
+            "physical_cell": bundle_pi.physical_cell,
+        })
+        pi_doc.insert(ignore_permissions=True)
 
-                # Identity
-                "production_item_number": reserved_numbers[idx],
-                "tracking_tag": unit_tag_doc.name,
-                "tracking_order": bundle_pi.tracking_order,
-                "bundle_configuration": bundle_pi.bundle_configuration,
-                "component": bundle_pi.component,
+        # ---- PI Tag Map ----
+        frappe.get_doc({
+            "doctype": "Production Item Tag Map",
+            "production_item": pi_doc.name,
+            "tracking_tag": unit_tag_doc.name,
+            "is_active": 1,
+            "linked_on": frappe.utils.now_datetime(),
+            "activated_source": "Unlink Link",
+        }).insert(ignore_permissions=True)
 
-                # Quantity / size
-                "quantity": 1,
-                "size": bundle_pi.size,
+        # ---- Switch Log ----
+        frappe.get_doc({
+            "doctype": "Switch Log",
+            "switch_type": "Bundle to Single Unit",
+            "switched_on": frappe.utils.now_datetime(),
+            "switched_by": frappe.session.user,
+            "from_production_items": [{"production_item": bundle_pi.name}],
+            "to_production_items": [{"production_item": pi_doc.name}],
+        }).insert(ignore_permissions=True)
 
-                # Operation context (INHERIT BUNDLE)
-                "current_operation": bundle_pi.current_operation,
-                "current_workstation": bundle_pi.current_workstation,
-                "next_operation": bundle_pi.next_operation,
-                "next_workstation": bundle_pi.next_workstation,
-                "physical_cell": bundle_pi.physical_cell,
+        # ---- Item Scan Log (OP Unlink Link) ----
+        frappe.get_doc({
+            "doctype": "Item Scan Log",
+            "production_item": pi_doc.name,
+            "tracking_tag": unit_tag_doc.name,
+            "operation": ws_info["operation_name"],
+            "workstation": workstation,
+            "physical_cell": ws_info["cell_id"],
+            "status": "Unlink Link",
+            "log_status": "Completed",
+            "log_type": "Auto",
+            "quantity": 1,
+            "scan_time": frappe.utils.now_datetime(),
+            "logged_time": frappe.utils.now_datetime(),
+            "scanned_by": frappe.session.user,
+        }).insert(ignore_permissions=True)
 
-                # Device / type
-                "device_id": bundle_pi.device_id,
-                "type": bundle_pi.type,
+        created_units.append({
+            "production_item": pi_doc.name,
+            "production_item_number": pi_doc.production_item_number,
+            "tag": unit_tag,
+        })
 
-                # Status
-                "status": bundle_pi.status,
-                "tracking_status": "Active",
-                "source": "Unlink Link",
-            })
-            pi_doc.insert(ignore_permissions=True)
+    # --------------------------------------------------
+    # 7️⃣ Bundle Scan Log at OP Unlink Link 
+    # --------------------------------------------------
+    frappe.get_doc({
+        "doctype": "Item Scan Log",
+        "production_item": bundle_pi.name,
+        "tracking_tag": bundle_pi.tracking_tag,
+        "operation": ws_info["operation_name"],
+        "workstation": workstation,
+        "physical_cell": ws_info["cell_id"],
+        "status": "Unlink Link",
+        "log_status": "Completed",
+        "log_type": "Auto",
+        "quantity": bundle_pi.quantity,
+        "scan_time": frappe.utils.now_datetime(),
+        "logged_time": frappe.utils.now_datetime(),
+        "scanned_by": frappe.session.user,
+    }).insert(ignore_permissions=True)
 
-            # ---- Production Item Tag Map ----
-            frappe.get_doc({
-                "doctype": "Production Item Tag Map",
-                "production_item": pi_doc.name,
-                "tracking_tag": unit_tag_doc.name,
-                "is_active": 1,
-                "linked_on": frappe.utils.now_datetime(),
-                "activated_source": "Tag Switch",
-            }).insert(ignore_permissions=True)
+    # --------------------------------------------------
+    # 8️⃣ Deactivate bundle tag mapping
+    # --------------------------------------------------
+    frappe.db.set_value(
+        "Production Item Tag Map",
+        {
+            "production_item": bundle_pi.name,
+            "tracking_tag": bundle_pi.tracking_tag,
+            "is_active": 1,
+        },
+        {
+            "is_active": 0,
+            "deactivated_source": "Unlink Link",
+        },
+        update_modified=False,
+    )
 
-            # ---- Switch Log ----
-            frappe.get_doc({
-                "doctype": "Switch Log",
-                "switch_type": "Bundle to Single Unit",
-                "switched_on": frappe.utils.now_datetime(),
-                "switched_by": frappe.session.user,
-                "from_production_items": [
-                    {"production_item": bundle_pi.name}
-                ],
-                "to_production_items": [
-                    {"production_item": pi_doc.name}
-                ],
-            }).insert(ignore_permissions=True)
+    # --------------------------------------------------
+    # 9️⃣ Mark bundle as scrapped
+    # --------------------------------------------------
+    frappe.db.set_value(
+        "Production Item",
+        bundle_pi.name,
+        {
+            "status": "Unlink Link Scrap",
+            "tracking_status": "Completed",
+            "unlinked_source": "Unlink Link",
+        },
+        update_modified=False,
+    )
 
-            # ---- Item Scan Log (ACTIVATION) ----
-            frappe.get_doc({
-                "doctype": "Item Scan Log",
-                "production_item": pi_doc.name,
-                "tracking_tag": unit_tag_doc.name,
-                "operation": ws_info["operation_name"],
-                "workstation": workstation,
-                "physical_cell": ws_info["cell_id"],
-                "status": "Activated",
-                "log_status": "Completed",
-                "log_type": "Auto",
-                "quantity": 1,
-                "scan_time": frappe.utils.now_datetime(),
-                "scanned_by": frappe.session.user,
-            }).insert(ignore_permissions=True)
-
-            created_units.append({
-                "production_item": pi_doc.name,
-                "production_item_number": pi_doc.production_item_number,
-                "tag": unit_tag,
-            })
-
-        # --------------------------------------------------
-        # 7️⃣ Deactivate bundle tag mapping
-        # --------------------------------------------------
-        frappe.db.set_value(
-            "Production Item Tag Map",
-            {
-                "production_item": bundle_pi.name,
-                "tracking_tag": bundle_pi.tracking_tag,
-                "is_active": 1,
-            },
-            {
-                "is_active": 0,
-                "deactivated_source": "Unlink Link",
-            },
-            update_modified=False,
-        )
-
-        # --------------------------------------------------
-        # 8️⃣ Mark bundle as scrapped
-        # --------------------------------------------------
-        frappe.db.set_value(
-            "Production Item",
-            bundle_pi.name,
-            {
-                "status": "Unlink Link Scrap",
-                "tracking_status": "Completed",
-                "unlinked_source": "Unlink Link",
-            },
-            update_modified=False,
-        )
-
-        frappe.db.commit()
-
-        # --------------------------------------------------
-        # 9️⃣ RESPONSE
-        # --------------------------------------------------
-        return _success(
-            {
-                "bundleProductionItem": bundle_pi.name,
-                "bundleQuantity": bundle_pi.quantity,
-                "unitItems": created_units,
-            },
-            _("Unlink / Link completed successfully"),
-        )
-
-    except Exception:
-        frappe.db.rollback()
-        raise
-
+    # --------------------------------------------------
+    # 🔟 RESPONSE
+    # --------------------------------------------------
+    return _success(
+        {
+            "bundleProductionItem": bundle_pi.name,
+            "bundleQuantity": bundle_pi.quantity,
+            "unitItems": created_units,
+        },
+        _("Unlink / Link completed successfully"),
+    )
 
 # ---------------------------------------------------------------------------
 # API 4️⃣ : CANCEL UNLINK / LINK
@@ -475,17 +444,15 @@ def cancel_unlink_link():
 
     frappe.db.begin()
     try:
-        # Delete created unit PIs (cascade deletes scan logs & maps)
         for u in unit_items:
-            if u.get("productionItem"):
+            if u.get("production_item"):
                 frappe.delete_doc(
                     "Production Item",
-                    u["productionItem"],
+                    u["production_item"],
                     ignore_permissions=True,
                     force=True,
                 )
 
-        # Restore bundle status
         frappe.db.set_value(
             "Production Item",
             bundle_pi,
