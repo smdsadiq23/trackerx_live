@@ -58,13 +58,9 @@ def _compute_skipped_ops_for_forward_jump(
     current_operation: str,
 ) -> List[str]:
     """
-    Returns the list of intermediate ops strictly between last_completed_op and current_operation,
-    using the *best* operation map (CKP preferred, then TO), excluding:
-      - CKP Outsourced ops
-      - Any Activation-like ops
-    If we cannot determine a monotonically increasing sequence, returns [].
+    Returns intermediate ops between last_completed_op and current_operation.
+    Now supports current_operation being a 'next_operation' (terminal node).
     """
-    # Get best opmap (CKP/TO)
     rows, _ = SequenceOfOpeationUtil._get_best_opmap_rows(
         tracking_order=tracking_order,
         component_id=component_id,
@@ -74,13 +70,40 @@ def _compute_skipped_ops_for_forward_jump(
     if not rows:
         return []
 
-    # CKP outsourced filter (normalized)
+    # Get outsourced ops (normalized)
     ckp_name = SequenceOfOpeationUtil._ckp_name_for_pi(production_item, production_item_number)
-    outsourced = SequenceOfOpeationUtil._outsourced_ops_for_ckp(ckp_name)  # set of normalized names
+    outsourced = SequenceOfOpeationUtil._outsourced_ops_for_ckp(ckp_name)
 
-    # Build normalized index by name and a sequence map
-    norm_by_name = {_norm(r.get("operation")): r.get("operation") for r in rows if r.get("operation")}
-    seq_map = _sequence_map(rows)
+    # --- BUILD FULL OPERATION MAP INCLUDING next_operation ---
+    # Track: op_name → sequence_no (use parent row's seq for next_op)
+    op_to_seq: Dict[str, int] = {}
+    op_to_original: Dict[str, str] = {}  # normalized → original name
+
+    for r in rows:
+        seq_no = r.get("sequence_no")
+        if seq_no is None:
+            continue  # skip rows without sequence_no
+
+        # Register the 'operation' itself
+        op = r.get("operation")
+        if op:
+            n_op = _norm(op)
+            if n_op not in outsourced:
+                op_to_seq[op] = seq_no
+                op_to_original[n_op] = op
+
+        # Register the 'next_operation' as a valid terminal op
+        next_op = r.get("next_operation")
+        if next_op:
+            n_next = _norm(next_op)
+            if n_next not in outsourced:
+                # Only assign sequence_no if not already set (or if higher)
+                if next_op not in op_to_seq or op_to_seq[next_op] < seq_no:
+                    op_to_seq[next_op] = seq_no + 1  # place it AFTER the current op
+                    op_to_original[n_next] = next_op
+
+    # Rebuild normalized lookup
+    norm_by_name = {_norm(name): name for name in op_to_seq.keys()}
 
     def canon(name: Optional[str]) -> Optional[str]:
         if not name:
@@ -91,30 +114,28 @@ def _compute_skipped_ops_for_forward_jump(
     last_op = canon(last_completed_op)
     curr_op = canon(current_operation)
 
-    # Both must exist in map with valid sequence indices for a clean forward jump
-    if curr_op not in seq_map or seq_map.get(curr_op) is None:
+    # Both must be in the expanded map
+    if curr_op not in op_to_seq:
         return []
-    curr_seq = seq_map[curr_op]
+    curr_seq = op_to_seq[curr_op]
 
-    if (not last_op) or (last_op not in seq_map) or (seq_map.get(last_op) is None):
-        # No valid last op → treat as before the first step
-        lower_ops = [op for op, s in seq_map.items() if s is not None and s < curr_seq]
+    if (not last_op) or (last_op not in op_to_seq):
+        # No valid last op → treat as before first step
+        lower_ops = [op for op, s in op_to_seq.items() if s < curr_seq]
     else:
-        last_seq = seq_map[last_op]
-        if last_seq is None or last_seq >= curr_seq:
+        last_seq = op_to_seq[last_op]
+        if last_seq >= curr_seq:
             return []
-        lower_ops = [op for op, s in seq_map.items() if s is not None and last_seq < s < curr_seq]
+        lower_ops = [op for op, s in op_to_seq.items() if last_seq < s < curr_seq]
 
-    # --- FILTERS ---
-    # 1) Remove outsourced (by normalized name)
-    # 2) Remove Activation-like ops (by name)
+    # Filter out activation-like ops
     filtered = [
         op for op in lower_ops
-        if _norm(op) not in outsourced and not _is_activation_like(op)
+        if not _is_activation_like(op)
     ]
 
-    # Order by sequence_no ascending
-    filtered.sort(key=lambda op: seq_map[op])
+    # Sort by sequence
+    filtered.sort(key=lambda op: op_to_seq[op])
     return filtered
 
 
