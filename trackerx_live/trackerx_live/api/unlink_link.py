@@ -149,10 +149,10 @@ def _reserve_pi_numbers(tracking_order: str, count: int) -> list[str]:
 def validate_bundle_unlink_link():
     payload = frappe.local.form_dict or {}
 
-    workstation = payload.get("wsId")
+    workstation = payload.get("workstation")
     bundle_tag = payload.get("bundleTag")
 
-    _require(workstation, _("wsId is required"))
+    _require(workstation, _("workstation is required"))
     _require(bundle_tag, _("bundleTag is required"))
 
     bundle_pi = _get_bundle_pi_by_tag(bundle_tag)
@@ -432,8 +432,11 @@ def submit_unlink_link():
         frappe.db.set_value(
             "Production Item",
             bundle_pi.name,
-            "status",
-            "Unlink Link Scrap",
+            {
+                "status": "Unlink Link Scrap",
+                "tracking_status": "Completed",
+                "unlinked_source": "Unlink Link",
+            },
             update_modified=False,
         )
 
