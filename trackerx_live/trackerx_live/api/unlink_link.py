@@ -126,31 +126,123 @@ def validate_bundle_unlink_link():
             "pendingUnitCount": bundle_pi["quantity"],
             "scanCompleted": False,
         },
-        _("Bundle validated successfully"),
+        _("Bundle Tag validated successfully"),
     )
 
 
 # ---------------------------------------------------------------------------
-# API 2️⃣ : VALIDATE UNIT TAG
+# API 2️⃣ : VALIDATE UNIT TAG (BULK)
 # ---------------------------------------------------------------------------
 
 @frappe.whitelist()
 def validate_unit_unlink_link():
     payload = frappe.local.form_dict or {}
 
-    unit_tag = payload.get("unitTag")
+    unit_tags = payload.get("unitTags") or []
     bundle_tag = payload.get("bundleTag")
 
-    _require(unit_tag, _("unitTag is required"))
     _require(bundle_tag, _("bundleTag is required"))
 
-    if unit_tag == bundle_tag:
-        frappe.throw(_("Unit tag cannot be same as bundle tag"))
+    if not isinstance(unit_tags, list) or not unit_tags:
+        frappe.throw(_("unitTags must be a non-empty list"))
 
-    if _unit_tag_already_used(unit_tag):
-        frappe.throw(_("Unit tag already used: {0}").format(unit_tag))
+    # Get bundle information to determine expected quantity
+    bundle_pi = _get_bundle_pi_by_tag(bundle_tag)
+    expected_quantity = bundle_pi.get("quantity", 0)
 
-    return _success({"unitTag": unit_tag, "valid": True}, _("Unit tag validated"))
+    # Validate each unit tag and collect results
+    validation_results = []
+    valid_tags = []
+    invalid_tags = []
+    
+    seen_tags = set()
+    
+    for unit_tag in unit_tags:
+        result = {
+            "unitTag": unit_tag,
+            "valid": True,
+            "error": None
+        }
+        
+        # Check if unit tag is empty
+        if not unit_tag or not str(unit_tag).strip():
+            result["valid"] = False
+            result["error"] = "Unit tag cannot be empty"
+            invalid_tags.append(result)
+            validation_results.append(result)
+            continue
+        
+        unit_tag = str(unit_tag).strip()
+        result["unitTag"] = unit_tag
+        
+        # Check if unit tag is same as bundle tag
+        if unit_tag == bundle_tag:
+            result["valid"] = False
+            result["error"] = "Unit tag cannot be same as bundle tag"
+            invalid_tags.append(result)
+            validation_results.append(result)
+            continue
+        
+        # Check for duplicates within the current scan
+        if unit_tag in seen_tags:
+            result["valid"] = False
+            result["error"] = "Duplicate unit tag in current scan"
+            invalid_tags.append(result)
+            validation_results.append(result)
+            continue
+        
+        seen_tags.add(unit_tag)
+        
+        # Check if tag already exists in database
+        if _unit_tag_already_used(unit_tag):
+            result["valid"] = False
+            result["error"] = f"Unit tag already used: {unit_tag}"
+            invalid_tags.append(result)
+            validation_results.append(result)
+            continue
+        
+        # Tag is valid
+        valid_tags.append(result)
+        validation_results.append(result)
+    
+    # Determine overall validation status
+    all_valid = len(invalid_tags) == 0
+    
+    # Calculate scanned and pending counts
+    scanned_count = len(valid_tags)
+    pending_count = expected_quantity - scanned_count
+    scan_completed = scanned_count == expected_quantity and all_valid
+    
+    response_data = {
+        "bundleTag": bundle_tag,
+        "bundleProductionItem": bundle_pi["name"],
+        "componentId": bundle_pi["component"],
+        "bundleQuantity": expected_quantity,
+        "totalScanned": len(unit_tags),
+        "validCount": len(valid_tags),
+        "invalidCount": len(invalid_tags),
+        "scannedUnitCount": scanned_count,
+        "pendingUnitCount": pending_count,
+        "scanCompleted": scan_completed,
+        "allValid": all_valid,
+        "validationResults": validation_results,
+        "validTags": [tag["unitTag"] for tag in valid_tags],
+        "invalidTags": [{"tag": tag["unitTag"], "error": tag["error"]} for tag in invalid_tags]
+    }
+    
+    if all_valid:
+        if scan_completed:
+            message = _("All {0} unit tags validated successfully. Scan completed!").format(expected_quantity)
+        else:
+            message = _("{0} of {1} unit tags validated. {2} pending.").format(
+                scanned_count, expected_quantity, pending_count
+            )
+    else:
+        message = _("{0} valid, {1} invalid out of {2} unit tags. {3} pending.").format(
+            len(valid_tags), len(invalid_tags), len(unit_tags), pending_count
+        )
+    
+    return _success(response_data, message)
 
 
 # ---------------------------------------------------------------------------
@@ -161,11 +253,11 @@ def validate_unit_unlink_link():
 def submit_unlink_link():
     payload = frappe.local.form_dict or {}
 
-    workstation = payload.get("wsId")
+    workstation = payload.get("workstation")
     bundle_tag = payload.get("bundleTag")
     unit_tags = payload.get("unitTags") or []
 
-    _require(workstation, _("wsId is required"))
+    _require(workstation, _("workstation is required"))
     _require(bundle_tag, _("bundleTag is required"))
 
     if not isinstance(unit_tags, list) or not unit_tags:
