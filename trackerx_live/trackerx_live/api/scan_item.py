@@ -303,7 +303,7 @@ def scan_item(tags, workstation, scan_source="QC", remarks=None):
                     "workstation": workstation,
                     "workstation_name": workstation,
                     "color": fg_item_doc.custom_colour_name,
-                    "style": style_master_doc.style_name,
+                    "style": style_master_doc.name,
                     "season": fg_item_doc.custom_season,
                     "material": fg_item_doc.custom_material_composition,
                     "prev_operation_ids": [],

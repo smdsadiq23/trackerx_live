@@ -944,8 +944,11 @@ class SequenceOfOpeationUtil:
     @staticmethod
     def _has_completed_non_rework_scan_at(production_item: str, operation: str, workstation: str) -> bool:
         """
-        True iff a Completed log already exists for THIS PI at (operation, workstation)
-        with a status that is NOT a rework-type. Rework statuses do not block duplicates.
+        True iff a non-cancelled log already exists for THIS PI at (operation, workstation)
+        with a status that is NOT a rework-type.
+
+        Covers BOTH Completed AND Draft (in-flight) logs to prevent race-condition duplicates
+        where a second scan arrives before the first scan has been passed/completed.
         """
         rows = frappe.get_all(
             "Item Scan Log",
@@ -953,10 +956,10 @@ class SequenceOfOpeationUtil:
                 "production_item": production_item,
                 "operation": operation,
                 "workstation": workstation,
-                "log_status": "Completed",
+                "log_status": ["!=", "Cancelled"],   # <-- was: "Completed" only
             },
-            fields=["name", "status"],
-            limit=5,
+            fields=["name", "status", "log_status"],
+            limit=10,
         )
         for r in rows:
             if _norm(r.get("status")) not in _REWORK_STATUSES_NORM:
