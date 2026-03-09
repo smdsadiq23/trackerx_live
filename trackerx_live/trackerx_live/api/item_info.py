@@ -105,6 +105,7 @@ def get_item_information(tags, workstation, remarks=None):
                 results.append({
                     "production_item_number": production_item_doc.production_item_number,
                     "tracking_order": production_item_doc.tracking_order,
+                    "work_order": production_item_bc_doc.work_order,
                     "bundle_configuration": production_item_doc.bundle_configuration,
                     "component": production_item_doc.component,
                     "component_name": production_item_doc.component,
@@ -122,7 +123,7 @@ def get_item_information(tags, workstation, remarks=None):
                     "workstation": workstation,
                     "workstation_name": workstation,
                     "color": fg_item_doc.custom_colour_name,
-                    "style": style_master_doc.style_name,
+                    "style": style_master_doc.name,
                     "season": fg_item_doc.custom_season,
                     "material": fg_item_doc.custom_material_composition,
                     "prev_operation_ids": prev_operations,
