@@ -18,8 +18,8 @@ from trackerx_live.trackerx_live.api.live_dashboard import get_wip, get_cell_wip
 # scheduler entrypoint (cron in hooks.py should call this)
 @frappe.whitelist()
 def run_every_min():
-    minute_from = now_datetime().replace(second=0, microsecond=0)
-    minute_to = minute_from + timedelta(minutes=1)
+    minute_to   = now_datetime().replace(second=0, microsecond=0)  # current minute start = prev minute END
+    minute_from = minute_to - timedelta(minutes=1)                 # prev minute START
     hour_from = minute_from.replace(minute=0)
     hour_to = hour_from + timedelta(hours=1)
 
