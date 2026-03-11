@@ -4,6 +4,10 @@ import abc
 import math
 import frappe
 
+from trackerx_live.trackerx_live.utils.clean_param import _clean_kwargs
+
+_INPUT_KEYS = ("physical_cell", "operation", "workstation", "device_id", "period")
+
 
 class TargetService(abc.ABC):
 
@@ -87,11 +91,6 @@ class LiveTargetService(TargetService):
     def get_physical_cell_hours(physical_cell: str):
         """
         Return (start_time, end_time) for the given Physical Cell as time objects.
-
-        Assumes "Physical Cell" Doctype has fields:
-        - cell_number  (used as key)
-        - start_time   (Time / Duration)
-        - end_time     (Time / Duration)
         """
         if not physical_cell:
             return None, None
@@ -115,14 +114,6 @@ class LiveTargetService(TargetService):
         """
         Restrict query to full hourly blocks that fall within the Physical Cell
         working window, rounded to full hours.
-
-        Example:
-        - cell_start = 09:15 -> use 09:00 as lower bound
-        - cell_end   = 17:30 -> use 18:00 as upper bound
-
-        We then include only rows where:
-        TIME(from_time) >= cell_start_hour
-        AND TIME(to_time)   <= cell_end_hour
         """
         physical_cell = inputs.get("physical_cell")
         if not physical_cell:
@@ -132,14 +123,11 @@ class LiveTargetService(TargetService):
         if not (cell_start and cell_end):
             return
 
-        # Only handle non-overnight shifts for now
         if cell_end <= cell_start:
             return
 
-        # Floor start to previous hour: e.g. 09:15 -> 09:00
         start_hour = dtime(cell_start.hour, 0, 0)
 
-        # Ceil end to next hour if it has minutes/seconds: 17:30 -> 18:00
         if cell_end.minute or cell_end.second:
             dummy_dt = datetime.combine(datetime.today().date(), cell_end) + timedelta(hours=1)
             end_hour = dtime(dummy_dt.hour, 0, 0)
@@ -160,25 +148,16 @@ class LiveTargetService(TargetService):
     # -------------------------------------------------------------------------
 
     def get_total_target(self, inputs: dict, from_date: datetime, to_date: datetime) -> float:
-        """
-        Returns the sum of 'target' from Hourly Target based on filters and date range using SQL.
+        inputs = _clean_kwargs(inputs, *_INPUT_KEYS)
 
-        For Physical Cell:
-          - if cell starts at 09:15, we include 09:00–10:00 (and subsequent hours)
-          - if cell ends at 17:30, we include 17:00–18:00
-
-        No prorata distribution; we take full hourly blocks.
-        """
         conditions = ["`from_time` < %(to_date)s", "`to_time` > %(from_date)s"]
         values = {"from_date": from_date, "to_date": to_date}
 
-        # Optional filters
         for key in ["physical_cell", "operation", "workstation"]:
             if inputs.get(key):
                 conditions.append(f"`{key}` = %({key})s")
                 values[key] = inputs[key]
 
-        # Apply Physical Cell operating hours (rounded to full hours)
         self._add_physical_cell_time_filter(inputs, conditions, values)
 
         where_clause = " AND ".join(conditions)
@@ -192,12 +171,8 @@ class LiveTargetService(TargetService):
         return (result[0].get("total_target") or 0.0) if result else 0.0
 
     def get_hourly_target(self, inputs: dict, from_date: datetime, to_date: datetime) -> dict:
-        """
-        Returns hour-wise target for the given filters and date range.
+        inputs = _clean_kwargs(inputs, *_INPUT_KEYS)
 
-        Assumes each row in `tabHourly Target` represents a 1-hour block.
-        No prorata: each row's target is assigned entirely to its hour.
-        """
         conditions = ["`from_time` < %(to_date)s", "`to_time` > %(from_date)s"]
         values = {"from_date": from_date, "to_date": to_date}
 
@@ -234,10 +209,8 @@ class LiveTargetService(TargetService):
         return hourly_targets
 
     def get_defective_unit_limit(self, inputs: dict, from_date: datetime, to_date: datetime) -> float:
-        """
-        Returns the sum of 'defective_unit_limit' over the given range and filters,
-        using the same Physical Cell full-hour logic as get_total_target.
-        """
+        inputs = _clean_kwargs(inputs, *_INPUT_KEYS)
+
         conditions = ["`from_time` < %(to_date)s", "`to_time` > %(from_date)s"]
         values = {"from_date": from_date, "to_date": to_date}
 
@@ -259,10 +232,8 @@ class LiveTargetService(TargetService):
         return (result[0].get("limit_value") or 0.0) if result else 0.0
 
     def get_defects_limit(self, inputs: dict, from_date: datetime, to_date: datetime) -> float:
-        """
-        Returns the sum of 'defects_limit' over the given range and filters,
-        using the same Physical Cell full-hour logic as get_total_target.
-        """
+        inputs = _clean_kwargs(inputs, *_INPUT_KEYS)
+
         conditions = ["`from_time` < %(to_date)s", "`to_time` > %(from_date)s"]
         values = {"from_date": from_date, "to_date": to_date}
 
@@ -300,11 +271,9 @@ class ConfigTargetService(TargetService):
         self._initialized = True
 
     def get_total_target(self, inputs: dict, from_date: datetime, to_date: datetime) -> float:
-        # Simulated config-based total target
         return math.ceil(random.uniform(1000.0, 5000.0))
 
     def get_hourly_target(self, inputs: dict, from_date: datetime, to_date: datetime) -> dict:
-        # Simulated config-based hourly targets
         hourly_targets = {}
         current_time = from_date.replace(minute=0, second=0, microsecond=0)
         end_time = to_date.replace(minute=0, second=0, microsecond=0)
@@ -316,9 +285,7 @@ class ConfigTargetService(TargetService):
         return hourly_targets
 
     def get_defective_unit_limit(self, inputs: dict, from_date: datetime, to_date: datetime) -> float:
-        # Simulated limit from config
         return math.ceil(random.uniform(10.0, 50.0))
 
     def get_defects_limit(self, inputs: dict, from_date: datetime, to_date: datetime) -> float:
-        # Simulated limit from config
         return math.ceil(random.uniform(20.0, 100.0))
