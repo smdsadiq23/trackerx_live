@@ -140,6 +140,32 @@ def count_tags(tag_numbers, ws_name):
             new_scan_log.production_item_type = production_item_doc.type
             new_scan_log.insert()
 
+            # -----------------------------------------------------------------------
+            # Race-condition guard: cancel any sibling logs that also raced through
+            # the SOP check and were inserted concurrently. Whichever request wins
+            # the post-insert cancel owns the final Completed log.
+            # -----------------------------------------------------------------------
+            sibling_logs = frappe.get_all(
+                "Item Scan Log",
+                filters={
+                    "production_item": production_item_doc.name,
+                    "operation": current_operation,
+                    "workstation": current_workstation,
+                    "log_status": ["!=", "Cancelled"],
+                    "name": ["!=", new_scan_log.name],
+                    "status": ["not in", ["QC Rework", "SP Rework"]],
+                },
+                fields=["name"],
+            )
+            for sibling in sibling_logs:
+                frappe.db.set_value(
+                    "Item Scan Log",
+                    sibling["name"],
+                    "log_status",
+                    "Cancelled",
+                    update_modified=False,
+                )            
+
             # Only update status if not already "In Production"
             current_status = frappe.db.get_value("Production Item", production_item_doc.name, "status")
 
