@@ -279,6 +279,22 @@ def create_production_item(
                 "type": item_type,   # Component / Unit
             })
             pi.insert(ignore_permissions=True)
+
+            # -----------------------------------------------------------------------
+            # Race-condition guard: re-check cap AFTER insert within same transaction.
+            # If another concurrent request also slipped past the pre-check, the total
+            # count will now exceed the cap — rollback this entire request.
+            # -----------------------------------------------------------------------
+            current_total = frappe.db.count(
+                "Production Item",
+                {"tracking_order": tracking_order, "bundle_configuration": bundle_configuration}
+            )
+            if current_total > cap:
+                frappe.throw(
+                    _("Bundle activation limit reached due to a concurrent activation. Please try again."),
+                    ValidationError
+                )
+
             created_items.append(pi.name)
 
             # Tag Map
@@ -291,6 +307,21 @@ def create_production_item(
                 "activated_source": "App",
             })
             tag_map.insert(ignore_permissions=True)
+
+            # -----------------------------------------------------------------------
+            # Race-condition guard: check for duplicate tag maps AFTER insert.
+            # If two requests raced past the pre-check with the same tag, both will
+            # have inserted — detect and reject the duplicate.
+            # -----------------------------------------------------------------------
+            duplicate_maps = frappe.db.count(
+                "Production Item Tag Map",
+                {"tracking_tag": tag_id, "is_active": 1}
+            )
+            if duplicate_maps > 1:
+                frappe.throw(
+                    _(f"Tag {tracking_tags[idx]} was activated concurrently by another request. Please try again."),
+                    ValidationError
+                )            
 
             # Initial Scan Log (Activated)
             slog = frappe.get_doc({
