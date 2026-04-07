@@ -1,0 +1,168 @@
+{
+ "actions": [],
+ "allow_rename": 1,
+ "creation": "2026-04-01 18:04:53.225593",
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": [
+  "style_details_section",
+  "style",
+  "work_order",
+  "column_break_glbd",
+  "colour",
+  "sales_order",
+  "column_break_evog",
+  "brand",
+  "order_qty",
+  "column_break_quqc",
+  "season",
+  "delivery_date",
+  "yarn_details_section",
+  "total_yarn_required_kg",
+  "column_break_zahw",
+  "total_yarn_issued_for_knitting_kg",
+  "column_break_weix",
+  "total_yarn_wastage_kg",
+  "column_break_yycl",
+  "wastage_kg",
+  "day_wise_wastage_details_section",
+  "table_bhte"
+ ],
+ "fields": [
+  {
+   "fieldname": "style_details_section",
+   "fieldtype": "Section Break",
+   "label": "Style Details"
+  },
+  {
+   "fieldname": "style",
+   "fieldtype": "Link",
+   "label": "Style",
+   "options": "Style Master"
+  },
+  {
+   "fieldname": "work_order",
+   "fieldtype": "Data",
+   "label": "Work Order",
+   "options": "Work Order"
+  },
+  {
+   "fieldname": "column_break_glbd",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "colour",
+   "fieldtype": "Data",
+   "label": "Colour"
+  },
+  {
+   "fieldname": "sales_order",
+   "fieldtype": "Data",
+   "label": "Sales Order"
+  },
+  {
+   "fieldname": "column_break_evog",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "brand",
+   "fieldtype": "Data",
+   "label": "Brand",
+   "options": "Brand"
+  },
+  {
+   "fieldname": "order_qty",
+   "fieldtype": "Data",
+   "label": "Order Qty"
+  },
+  {
+   "fieldname": "column_break_quqc",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "season",
+   "fieldtype": "Data",
+   "label": "Season"
+  },
+  {
+   "fieldname": "delivery_date",
+   "fieldtype": "Data",
+   "label": "Delivery Date"
+  },
+  {
+   "fieldname": "yarn_details_section",
+   "fieldtype": "Section Break",
+   "label": "Yarn Details"
+  },
+  {
+   "fieldname": "total_yarn_required_kg",
+   "fieldtype": "Float",
+   "label": "Total Yarn Required (Kg)"
+  },
+  {
+   "fieldname": "column_break_zahw",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "total_yarn_issued_for_knitting_kg",
+   "fieldtype": "Float",
+   "label": "Total Yarn Issued for Knitting (Kg)"
+  },
+  {
+   "fieldname": "column_break_weix",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "total_yarn_wastage_kg",
+   "fieldtype": "Float",
+   "label": "Total Yarn Wastage (Kg)"
+  },
+  {
+   "fieldname": "column_break_yycl",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "wastage_kg",
+   "fieldtype": "Float",
+   "label": "Wastage %"
+  },
+  {
+   "fieldname": "day_wise_wastage_details_section",
+   "fieldtype": "Section Break",
+   "label": "Day wise wastage Details"
+  },
+  {
+   "fieldname": "table_bhte",
+   "fieldtype": "Table",
+   "label": "Date & Weight",
+   "options": "Wastage Details"
+  }
+ ],
+ "grid_page_length": 50,
+ "index_web_pages_for_search": 1,
+ "links": [],
+ "modified": "2026-04-08 00:00:06.905355",
+ "modified_by": "Administrator",
+ "module": "TrackerX Live",
+ "name": "Knitting Wastage",
+ "owner": "Administrator",
+ "permissions": [
+  {
+   "create": 1,
+   "delete": 1,
+   "email": 1,
+   "export": 1,
+   "print": 1,
+   "read": 1,
+   "report": 1,
+   "role": "System Manager",
+   "share": 1,
+   "write": 1
+  }
+ ],
+ "row_format": "Dynamic",
+ "rows_threshold_for_grid_search": 20,
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}

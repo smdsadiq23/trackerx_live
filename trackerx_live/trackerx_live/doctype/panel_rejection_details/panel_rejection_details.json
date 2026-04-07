@@ -1,0 +1,56 @@
+{
+ "actions": [],
+ "allow_rename": 1,
+ "creation": "2026-04-07 17:09:32.812341",
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "engine": "InnoDB",
+ "field_order": [
+  "rejection_details_section",
+  "panel",
+  "rejected_qty",
+  "rejection_reason"
+ ],
+ "fields": [
+  {
+   "fieldname": "rejection_details_section",
+   "fieldtype": "Section Break",
+   "label": "Rejection Details"
+  },
+  {
+   "fieldname": "panel",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Panel",
+   "options": "\nFront Panel\nBack Panel\nSleeve Right\nSleeve Left\nNeck\nCuff\nBottom\nTick Tick"
+  },
+  {
+   "fieldname": "rejected_qty",
+   "fieldtype": "Int",
+   "in_list_view": 1,
+   "label": "Rejected Qty"
+  },
+  {
+   "fieldname": "rejection_reason",
+   "fieldtype": "Select",
+   "in_list_view": 1,
+   "label": "Rejection Reason",
+   "options": "\nShade mismatch\nHoles\nNeedle drop\nDouble stitch\nUp and Down\nLoose tight\nPly missing\nWrong size marking\nCounting mismatch\nSleeve mismatch\nMeasurement variation"
+  }
+ ],
+ "grid_page_length": 50,
+ "index_web_pages_for_search": 1,
+ "istable": 1,
+ "links": [],
+ "modified": "2026-04-07 17:19:22.040595",
+ "modified_by": "Administrator",
+ "module": "TrackerX Live",
+ "name": "Panel Rejection Details",
+ "owner": "Administrator",
+ "permissions": [],
+ "row_format": "Dynamic",
+ "rows_threshold_for_grid_search": 20,
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "states": []
+}
